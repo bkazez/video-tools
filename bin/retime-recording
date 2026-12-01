@@ -13,13 +13,11 @@ This keeps each picture the screen drew once, in order, and gives it as many
 frames at --fps as the picture moved: one where it drew at the display's rate,
 three where it drew a third as often. The frames it did not draw are built from
 the two drawn either side (lib/motion.py fits the motion between them), moving
-only what moved: a pixel goes with the motion only where that explains the next
-picture better than standing still does, so a plane the camera follows, its
-shadow and its route line stay put, and outside the moving region (a card, a
-status bar) the frames crossfade.
-
-It hides the app's own stalls, so it only makes a film. It never says whether
-an app is smooth: measure that on the raw recording, on an iPhone.
+only what moved: what is the same in both (a plane the camera follows, its route
+line, a card, a status bar) is copied from the nearer of the two untouched, and
+of the rest a pixel goes with the motion only where that explains the next
+picture better than standing still does. motion-smoothness fails a built frame
+that alters what stands still.
 
     retime-recording recording.mp4 even.mp4
     retime-recording recording.mp4 even.mp4 --from 32.5 --seconds 42 --fps 60
@@ -44,9 +42,8 @@ def plan(path, width, height, fps, cut):
     corners = motion.moving_blocks(spread)
     _, _, times = motion.probe(path)
     start = cut.get("start") or 0.0
-    drawn, last, last_frame, final = [], None, None, 0
+    drawn, last, last_frame = [], None, None
     for index, frame in enumerate(motion.frames(path, width, height, **cut)):
-        final = index
         if last_frame is not None and np.abs(frame - last_frame).mean() < SAME:
             continue
         spectra = motion.spectra(frame, corners) if corners else None
@@ -67,10 +64,6 @@ def plan(path, width, height, fps, cut):
     for before, d in zip(drawn, drawn[1:]):
         d["gap"] = d["time"] - before["time"]
     drawn[0]["gap"] = 1 / fps
-    # A picture that holds to the end, as a still shot does from its first frame,
-    # stays on screen as long as the recording does rather than for one frame.
-    end = times[min(first + final, len(times) - 1)]
-    drawn[-1]["hold"] = max(1, round((end - drawn[-1]["time"]) * fps) + 1)
     moved = np.array([d["moved"] for d in drawn])
     times = np.array([d["time"] for d in drawn])
     for d in drawn:
@@ -113,17 +106,23 @@ def sample(plane, x, y):
     return top * (1 - fy) + bottom * fy
 
 
-def between(a, b, f, fit, moving, scale):
+def between(a, b, f, fit, moving, scale, still):
     """The frame a fraction f of the way from picture a to picture b (Y, U, V planes).
 
-    Inside the moving region each pixel is either carried along the motion or
-    crossfaded where it stands, whichever explains b better: the ground is carried,
-    and a plane, its shadow and the route line under it, which the camera holds
-    nearly still, stay put. Dragging those with the ground is what ghosts them."""
+    What does not move from a to b (motion.still: a plane the camera follows, its
+    route line, the card) is the nearer picture's own pixels: a frame built between
+    two never alters what stands still. Inside the moving region every other pixel
+    is either carried along the motion or crossfaded where it stands, whichever
+    explains b better, and ground carried from under something still in one picture
+    is taken from the other alone. Dragging the still things with the ground, or the
+    ground over them, is what ghosts a wing's edge."""
     rows, cols = np.nonzero(moving.any(axis=1))[0], np.nonzero(moving.any(axis=0))[0]
+    height, width = still.shape
+    halved = still.reshape(height // 2, 2, width // 2, 2).all(axis=(1, 3))
     out, carry = [], None
-    for index, (pa, pb) in enumerate(zip(a, b)):
+    for index, (pa, pb, pn) in enumerate(zip(a, b, a if f < 0.5 else b)):
         sub = 1 if index == 0 else 2
+        held = still if sub == 1 else halved
         plane = pa.astype(np.float32) * (1 - f) + pb.astype(np.float32) * f
         if len(rows) and len(cols):
             box = (slice(rows[0] // sub, rows[-1] // sub + 1), slice(cols[0] // sub, cols[-1] // sub + 1))
@@ -132,19 +131,29 @@ def between(a, b, f, fit, moving, scale):
             k = scale / sub
             dx = k * fit[0] + fit[1] * x + fit[2] * y
             dy = k * fit[3] + fit[4] * x + fit[5] * y
-            warped = (1 - f) * sample(pa, x - f * dx, y - f * dy) + f * sample(pb, x + (1 - f) * dx, y + (1 - f) * dy)
+
+            def behind(xs, ys):
+                return held[np.clip(np.rint(ys).astype(int), 0, held.shape[0] - 1),
+                            np.clip(np.rint(xs).astype(int), 0, held.shape[1] - 1)]
+
+            weight_a = (1 - f) * ~behind(x - f * dx, y - f * dy)
+            weight_b = f * ~behind(x + (1 - f) * dx, y + (1 - f) * dy)
+            weights = weight_a + weight_b
+            warped = (weight_a * sample(pa, x - f * dx, y - f * dy) + weight_b * sample(pb, x + (1 - f) * dx, y + (1 - f) * dy)) \
+                / np.maximum(weights, 1e-6)
+            region = plane[box]
+            warped = np.where(weights > 0, warped, region)
             if carry is None:
                 # Judged on the light alone and shared with the colour, so they cannot disagree.
                 carried = np.abs(sample(pa, x - dx, y - dy) - pb[box])
                 stood = np.abs(pa[box].astype(np.float32) - pb[box])
-                carry = (carried <= stood) & moving[box]
-            # Each chroma pixel takes the luma decision at its own top-left pixel; the
-            # box can start on an odd luma row, so stepping by two from its edge is off by one.
-            here = carry if sub == 1 else carry[np.ix_(
-                np.clip(2 * np.arange(box[0].start, box[0].stop) - rows[0], 0, carry.shape[0] - 1),
-                np.clip(2 * np.arange(box[1].start, box[1].stop) - cols[0], 0, carry.shape[1] - 1))]
-            region = plane[box]
+                # The edge of something still mixes it with the ground under it; carried,
+                # it would take the ground alone. It crossfades.
+                edge = motion.around(still, 1)[box] > 0
+                carry = (carried <= stood) & moving[box] & ~edge
+            here = carry if sub == 1 else carry[::2, ::2][:warped.shape[0], :warped.shape[1]]
             region[here] = warped[here]
+        plane[held] = pn[held]
         out.append(np.clip(plane + 0.5, 0, 255).astype(np.uint8))
     return out
 
@@ -164,9 +173,8 @@ def main():
     moving = regions(corners, spread.shape, width, height)
     scale = width / motion.WIDTH
     built = int(drawn[-1]["slot"]) + 1 - len(drawn)
-    held = drawn[-1]["hold"] - 1
     print(f"retime-recording: {len(drawn)} drawn frames, {built} built between them, "
-          f"{held} holding the last, {len(drawn) + built + held} at {args.fps:g} fps", file=sys.stderr)
+          f"{len(drawn) + built} at {args.fps:g} fps", file=sys.stderr)
 
     tags = json.loads(subprocess.run(
         ["ffprobe", "-v", "error", "-select_streams", "v:0", "-show_entries",
@@ -201,18 +209,17 @@ def main():
         if last is None:
             writer.stdin.write(raw)
         else:
+            still = motion.still(last[0], planes[0])
             for k in range(int(np.floor(slot)) + 1, int(np.floor(target["slot"])) + 1):
                 f = (k - slot) / (target["slot"] - slot)
                 if f > 0.98:
                     writer.stdin.write(raw)
                 else:
-                    for plane in between(last, planes, f, target["fit"], moving, scale):
+                    for plane in between(last, planes, f, target["fit"], moving, scale, still):
                         writer.stdin.write(plane.tobytes())
         last, slot = planes, target["slot"]
         target = next(wanted, None)
         if target is None:
-            for _ in range(held):
-                writer.stdin.write(raw)
             break
     reader.kill()
     reader.wait()

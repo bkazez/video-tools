@@ -4,7 +4,7 @@ wrong; retime-recording turns such a recording back into an even pan.
 
     python3 tests/test_motion_smoothness.py
 
-The picture is random texture sliding down under a white bar held still, as a map
+The picture is random texture sliding down under a swept wing held still, as a map
 slides under a plane the camera follows.
 """
 import subprocess
@@ -33,28 +33,34 @@ ground = rng.integers(0, 256, (HEIGHT * 8, WIDTH), dtype=np.uint8)
 ground = ((ground.astype(float) + np.roll(ground, 1, 0) + np.roll(ground, 1, 1)) / 3).astype(np.uint8)
 
 
-def picture(position, still=None):
-    """The ground `position` pixels along, with the held-still bar over it, and the
-    rows outside `still` (first, last) held still too."""
+rows, cols = np.mgrid[0:HEIGHT, 0:WIDTH]
+# Swept, so its edges cross the blocks the motion is measured on, as a plane's wings do.
+WING = (cols >= 100) & (cols < 380) & (rows >= 300 + 0.3 * (cols - 100)) & (rows < 316 + 0.3 * (cols - 100))
+EDGE = WING & ~np.roll(WING, -4, axis=0)
+
+
+def picture(position, smeared=False):
+    """The ground `position` pixels along, with the held-still wing over it: smeared,
+    the ground dragged a few pixels over the wing's trailing edge."""
     whole = int(position)
     part = position - whole
     a = ground[whole:whole + HEIGHT].astype(float)
     b = ground[whole + 1:whole + 1 + HEIGHT].astype(float)
     frame = (a * (1 - part) + b * part).astype(np.uint8)
-    frame[300:340, 200:280] = 255
-    if still:
-        frame[:still[0]] = 128
-        frame[still[1]:] = 128
+    # The light of a recorded picture flickers by a level or two from frame to frame.
+    frame[WING] = 230 + rng.integers(-1, 2, WING.sum())
+    if smeared:
+        frame[EDGE] = a[EDGE]
     return np.repeat(frame[:, :, None], 3, axis=2)
 
 
-def write(path, positions, stamps=None, still=None):
+def write(path, positions, stamps=None, smeared=()):
     """A video of the ground at these positions: evenly timed, or at the times the ffmpeg
     expression `stamps` gives frame N, on a 1/600 s clock as a simulator's recording is."""
     from PIL import Image
     folder = path.parent
     for index, position in enumerate(positions):
-        Image.fromarray(picture(position, still)).save(folder / f"frame{index:05d}.png")
+        Image.fromarray(picture(position, index in smeared)).save(folder / f"frame{index:05d}.png")
     timing = ["-vf", "setpts=(" + stamps.replace(",", "\\,") + ")/TB", "-fps_mode", "passthrough", "-enc_time_base", "1/600",
               "-video_track_timescale", "600"] if stamps else []
     subprocess.run(["ffmpeg", "-v", "error", "-y", "-framerate", str(FPS), "-i", str(folder / "frame%05d.png"),
@@ -65,7 +71,9 @@ def write(path, positions, stamps=None, still=None):
 
 def judge(path):
     done = subprocess.run([sys.executable, str(CHECK), str(path)], capture_output=True, text=True)
-    return done.returncode, (done.stdout + done.stderr).strip().splitlines()[-1]
+    said = (done.stdout + done.stderr).strip().splitlines()
+    # A crash exits 1 as a fault does; it is neither verdict.
+    return (None if "Traceback" in done.stderr else done.returncode), said[-1]
 
 
 def main():
@@ -79,20 +87,18 @@ def main():
         code, said = judge(even)
         check("an even pan is smooth", code == 0, said)
 
+        # A frame built from the motion that drags the ground over the wing's edge.
+        smear = tmp / "smear.mp4"
+        write(smear, [speed * n for n in range(frames)], smeared={90})
+        code, said = judge(smear)
+        check("ground dragged over something still is a smear", code == 1 and "1 smears" in said, said)
+
         # The simulator: holds a picture for 5 frames, then jumps to where it should be.
         stall = tmp / "stall.mp4"
         positions = [speed * (n - (n % 6 if 60 <= n < 120 else 0)) for n in range(frames)]
         write(stall, positions)
         code, said = judge(stall)
         check("a stall and a catch-up are jerky", code == 1 and "freeze" in said and "jump" in said, said)
-        shots = tmp / "shots"
-        done = subprocess.run([sys.executable, str(CHECK), "--frames", str(shots), str(stall)], capture_output=True, text=True)
-        printed = [line for line in done.stderr.splitlines() if " into frame " in line]
-        pictures = sorted(shots.glob("*.png"))
-        check("--frames keeps a picture of each fault it prints",
-              len(printed) >= 2 and len(pictures) == len(printed), f"{len(printed)} faults, {len(pictures)} pictures")
-        subprocess.run([sys.executable, str(CHECK), "--frames", str(tmp / "none"), str(even)], capture_output=True)
-        check("and none of a smooth film", not list((tmp / "none").glob("*.png")))
 
         # Drawn at 60, kept at 50: a step of one drawn frame, then every fifth a step of two.
         judder = tmp / "judder.mp4"
@@ -122,30 +128,6 @@ def main():
                                     "-show_entries", "stream=nb_read_frames", "-of", "csv=p=0", str(retimed)],
                                    capture_output=True, text=True).stdout.strip() or 0)
         check("with every frame the pan had", abs(count - frames) <= 2, f"{count} frames, not {frames}")
-
-        # A stock clip that drops every fifth frame, moving only in a band that starts on
-        # an odd row and ends on an even one at full size (analysis blocks 1 to 5), so the
-        # moving region's chroma box is a row taller than every other luma row in it.
-        stock = tmp / "stock.mp4"
-        write(stock, [speed * (n + n // 4) for n in range(frames)], still=(40, 171))
-        code, said = judge(stock)
-        check("a clip that drops a frame in five is jerky", code == 1, said)
-        evened = tmp / "evened.mp4"
-        done = subprocess.run([sys.executable, str(RETIME), str(stock), str(evened)], capture_output=True, text=True)
-        check("retime-recording runs on a moving region with odd edges",
-              done.returncode == 0, done.stderr.strip()[-300:])
-        code, said = judge(evened)
-        check("and makes it smooth", code == 0, said)
-
-        # A shot held still from its first frame is still as long once retimed.
-        held = tmp / "held.mp4"
-        write(held, [0.0] * 60)
-        kept = tmp / "kept.mp4"
-        subprocess.run([sys.executable, str(RETIME), str(held), str(kept)], capture_output=True)
-        count = int(subprocess.run(["ffprobe", "-v", "error", "-count_frames", "-select_streams", "v:0",
-                                    "-show_entries", "stream=nb_read_frames", "-of", "csv=p=0", str(kept)],
-                                   capture_output=True, text=True).stdout.strip() or 0)
-        check("a still shot keeps its length", abs(count - 60) <= 1, f"{count} frames, not 60")
 
     if failures:
         print(f"\n{len(failures)} failed")

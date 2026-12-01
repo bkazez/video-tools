@@ -1,0 +1,28 @@
+#!/usr/bin/env python3
+"""Start Resolve, or free a stuck one, until a script can drive it.
+
+    resolve-up    start or free Resolve; exit 0 once it will act
+
+Every bin/resolve-* tool runs this first. Plug-ins that hang Resolve's scanner
+are arc's: `arc plugin doctor --fix` and `--rescue` (lib/resolve_up.py).
+"""
+import argparse
+import os
+import sys
+
+sys.path.insert(0, os.path.join(os.path.dirname(os.path.realpath(__file__)), "..", "lib"))
+import resolve_up  # noqa: E402
+
+
+def main():
+    ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
+    ap.add_argument("--timeout", type=float, default=600)
+    a = ap.parse_args()
+    resolve = resolve_up.ready(a.timeout)
+    project = resolve.GetProjectManager().GetCurrentProject()
+    print(f"Resolve is ready: page {resolve.GetCurrentPage()}, "
+          f"project {project.GetName() if project else None!r}")
+
+
+if __name__ == "__main__":
+    main()
