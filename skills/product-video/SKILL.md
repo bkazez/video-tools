@@ -205,6 +205,26 @@ that restarts from the top reads as having done nothing except lose the viewer's
 place. Pick the wide or tall file with one `matchMedia` before playback starts,
 so only one of them is ever downloaded.
 
+## An App Store preview
+
+The same storyboard, in the store's shape: 886x1920 portrait or 1920x886
+landscape, 15-30 s, 30 fps at most, H.264 with a stereo AAC track
+([Apple's specs](https://developer.apple.com/help/app-store-connect/reference/app-preview-specifications)).
+The app fills the frame: no bezel, no camera moves, touch hotspots for taps,
+never a finger ([Apple](https://developer.apple.com/app-store/app-previews/)
+asks for native UI resolution rather than zooming in).
+
+- **It autoplays muted in search results, about a third of the screen
+  wide.** The first frame has to read at that size: color, a moving picture,
+  one big shape. Small type reads as gray.
+- **The one title Apple requires**: when features need a purchase, a
+  subscription or a login, say so in the footage or the end frame. Use the
+  owner's own sentence from the store description, over the last shot of the
+  app, never on a black card.
+- **Pick the poster frame** from the first seconds: it is what shows when
+  autoplay is off.
+- Each app's storyboard is `docs/app-store-preview.md` in its repo.
+
 ## The storyboard, and how a second product joins
 
 `reference/storyboard.md` in this skill is the grammar: one JSON file per film,
