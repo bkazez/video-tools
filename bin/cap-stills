@@ -2,7 +2,7 @@
 """cap-stills - shorten every still stretch of a video to at most MAX seconds,
 and leave everything that moves at its own speed.
 
-    cap-stills IN.mp4 OUT.mp4 [--max 3.5] [--blink 0.25] [--fps 60]
+    cap-stills IN.mp4 OUT.mp4 [--max 3.5] [--fit SECONDS] [--blink 0.25] [--fps 60]
 
 A filmed UI test on a busy Mac spends most of its length waiting: XCUITest
 takes seconds to find an element, and the screen holds still meanwhile. Playing
@@ -13,6 +13,11 @@ longer than MAX keeps its first MAX seconds, so a hold the test meant, a page
 left up to be read, is still a hold. Two stills less than BLINK apart are one:
 a text cursor blinking does not make a wait move. The film goes to a constant FPS first,
 since a simulator recording draws a frame only when something moves.
+
+--fit SECONDS shortens every hold alike, below MAX, until the film is no longer
+than SECONDS: how long a test waits depends on how busy the Mac was, so a fixed
+MAX lands a film on either side of a store's limit from one run to the next. It
+fails rather than cut a hold under --min-hold (0.75 s), too short to read.
 """
 import argparse
 import re
@@ -23,6 +28,8 @@ parser = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.R
 parser.add_argument("src")
 parser.add_argument("out")
 parser.add_argument("--max", type=float, default=3.5)
+parser.add_argument("--fit", type=float)
+parser.add_argument("--min-hold", type=float, default=0.75)
 parser.add_argument("--blink", type=float, default=0.25)
 parser.add_argument("--fps", type=int, default=60)
 args = parser.parse_args()
@@ -41,7 +48,23 @@ for start, end in zip(starts, ends):
         stills[-1][1] = end
     else:
         stills.append([start, end])
-cuts = [(start + args.max, end) for start, end in stills if end - start > args.max]
+
+
+def kept(hold):
+    return length - sum(max(0.0, end - start - hold) for start, end in stills)
+
+
+hold = args.max
+if args.fit is not None and kept(hold) > args.fit:
+    low = 0.0
+    for _ in range(60):
+        mid = (low + hold) / 2
+        low, hold = (mid, hold) if kept(mid) <= args.fit else (low, mid)
+    hold = low
+    if hold < args.min_hold:
+        sys.exit(f"cap-stills: {args.src} moves for {kept(0):.1f} s; with holds of {args.min_hold} s it is "
+                 f"{kept(args.min_hold):.1f} s, longer than --fit {args.fit}")
+cuts = [(start + hold, end) for start, end in stills if end - start > hold]
 dropped = sum(end - start for start, end in cuts)
 cut = "+".join(f"between(t,{a:.4f},{b:.4f})" for a, b in cuts) or "0"
 subprocess.run(
@@ -49,4 +72,4 @@ subprocess.run(
      f"fps={args.fps},select='not({cut})',setpts=N/{args.fps}/TB",
      "-r", str(args.fps), "-c:v", "libx264", "-crf", "8", "-preset", "fast", "-pix_fmt", "yuv420p", "-an", args.out],
     check=True)
-print(f"cap-stills: {len(cuts)} still stretches cut to {args.max} s, {length:.1f} s -> {length - dropped:.1f} s", file=sys.stderr)
+print(f"cap-stills: {len(cuts)} still stretches cut to {hold:.2f} s, {length:.1f} s -> {length - dropped:.1f} s", file=sys.stderr)
