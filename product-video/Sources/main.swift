@@ -345,7 +345,7 @@ let poster = (out as NSString).deletingPathExtension + "-poster.jpg"
 let posterAt = min(number("--poster-at", 3),
                    Double(timeline.frames - 1) / timeline.fps)
 run("ffmpeg", ["-y", "-ss", "\(max(posterAt, 0))", "-i", out,
-               "-frames:v", "1", "-q:v", "3", poster])
+               "-frames:v", "1", "-vf", "scale=out_range=full,format=yuvj420p", "-q:v", "3", poster])
 
 let size = ((try? FileManager.default.attributesOfItem(atPath: out))?[.size] as? Int) ?? 0
 print(String(format: "%@ (%.1f MB), %@", out, Double(size) / 1e6,
