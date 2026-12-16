@@ -53,12 +53,14 @@ DEVICE_DEMO = pathlib.Path.home() / "Projects/visual-test-tools/bin/device-demo"
 PR = pathlib.Path.home() / "Projects/manager/bin/pr"
 
 # Every cut a device's film has (product-video's built-in variants), by the Marcom asset type each one is.
+# The ones that fill the frame with the phone go first: a stutter shows there and not in a smaller
+# phone, so a recording that will not do is known after one cut.
 CUTS = {
-    "wide": "social.video_16x9",
-    "feed": "social.video_4x5",
-    "vertical": "social.reel",
-    "phone": "site.film",
     "preview": "app_store.app_preview.iphone",
+    "phone": "site.film",
+    "vertical": "social.reel",
+    "feed": "social.video_4x5",
+    "wide": "social.video_16x9",
 }
 
 
