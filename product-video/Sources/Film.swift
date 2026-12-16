@@ -298,10 +298,40 @@ enum Film {
         return (fade, 1.10 - 0.10 * eased)
     }
 
+    /// Where a step stands over an app that fills the picture, and its size
+    /// (`words_at`, `words_size`). Nil for every other film.
+    static var caption: (at: CGFloat, size: CGFloat)?
+
+    /// A step in the app's own empty stretch: no band of dark, which would cover
+    /// the app's words above and below, only a soft shadow. The largest size up to
+    /// the storyboard's that keeps it to two lines.
+    private static func drawCaption(_ text: String, at place: CGFloat, share: CGFloat,
+                                    scale: CGFloat, alpha: Double, in bounds: NSRect) {
+        var size = bounds.width * share
+        let lines = { (size: CGFloat) in
+            let drawn = line(text, size: size, alpha: alpha, in: bounds, fitted: false)
+            return (drawn.height / line("M", size: size, alpha: alpha, in: bounds, fitted: false).height).rounded()
+        }
+        while size > 12, lines(size) > 2 { size -= 1 }
+        let drawn = line(text, size: size * scale, alpha: alpha, in: bounds, fitted: false)
+        let shadow = NSShadow()
+        shadow.shadowBlurRadius = size * 0.45
+        shadow.shadowColor = NSColor.black.withAlphaComponent(0.8 * alpha)
+        NSGraphicsContext.saveGraphicsState()
+        shadow.set()
+        self.place(drawn.text, width: drawn.width, in: bounds,
+                   top: bounds.height * (1 - place) + drawn.height / 2)
+        NSGraphicsContext.restoreGraphicsState()
+    }
+
     static func drawStep(_ text: String, start: Double, end: Double, now at: Double,
                          handingOver: Bool = false, in bounds: NSRect) {
         let (alpha, scale) = pop(start, end, now: at, handingOver: handingOver)
         guard alpha > 0.01 else { return }
+        if let caption {
+            drawCaption(text, at: caption.at, share: caption.size, scale: scale, alpha: alpha, in: bounds)
+            return
+        }
         let drawn = line(text, size: 52 * scale, alpha: alpha, in: bounds)
         scrim(0.8 * alpha, over: bounds, height: drawn.height)
         place(drawn.text, width: drawn.width, in: bounds,
@@ -374,7 +404,8 @@ enum Film {
     /// that most makes a title look unset. The fix costs nothing: the narrowest
     /// width that still wraps to the same number of lines is, by construction,
     /// the one where every line is as full as the others.
-    private static func line(_ text: String, size: CGFloat, alpha: Double, in bounds: NSRect)
+    private static func line(_ text: String, size: CGFloat, alpha: Double, in bounds: NSRect,
+                             fitted: Bool = true)
         -> (text: NSAttributedString, height: CGFloat, width: CGFloat) {
         let paragraph = NSMutableParagraphStyle()
         paragraph.alignment = .center
@@ -383,8 +414,8 @@ enum Film {
             // Sized to the picture: a 26th of its width, or of three quarters
             // of its height when the picture is taller than it is wide, so a
             // phone-shaped film does not get captions a phone cannot read.
-            .font: NSFont.systemFont(ofSize: min(size, max(bounds.width, bounds.height * 0.75) / 26),
-                                     weight: .semibold),
+            .font: NSFont.systemFont(ofSize: fitted ? min(size, max(bounds.width, bounds.height * 0.75) / 26) : size,
+                                     weight: fitted ? .semibold : .bold),
             .foregroundColor: NSColor.white.withAlphaComponent(0.97 * alpha),
             .paragraphStyle: paragraph,
         ])

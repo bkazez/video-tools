@@ -16,8 +16,9 @@ struct Storyboard {
 
     /// `bezel` names the device the frames were recorded on, in place of the
     /// storyboard's: a screen stands in the bezel of the phone that drew it, or
-    /// its corners and notch do not meet the glass.
-    init(path: String, bezel: String? = nil) {
+    /// its corners and notch do not meet the glass. A `variant` with `events` of its
+    /// own is told by those, words included, as its frame source draws it.
+    init(path: String, bezel: String? = nil, variant: String? = nil) {
         guard var board = (FileManager.default.contents(atPath: path))
                 .flatMap({ try? JSONSerialization.jsonObject(with: $0) }) as? [String: Any] else {
             fail("could not read the storyboard \(path)")
@@ -31,7 +32,8 @@ struct Storyboard {
         beat = Storyboard.number(board["beat"])
         subdivide = max(Storyboard.number(board["subdivide"]) ?? 1, 1)
         // An empty list is a film with no words; no list at all is a typo.
-        guard let listed = board["events"] as? [[String: Any]] else { fail("the storyboard has no events") }
+        let own = variant.flatMap { board[$0] as? [String: Any] }?["events"]
+        guard let listed = (own ?? board["events"]) as? [[String: Any]] else { fail("the storyboard has no events") }
         events = listed.sorted { (Storyboard.number($0["at"]) ?? 0) < (Storyboard.number($1["at"]) ?? 0) }
     }
 
@@ -68,6 +70,12 @@ struct Storyboard {
         let background: NSColor?
         /// Whether the cards, steps and keycaps are drawn.
         let words: Bool
+        /// Where steps are centred, as a share of the picture's height from its top,
+        /// for an app that fills the picture and has an empty stretch there. Nil
+        /// leaves the place to `Film.titleBaseline`.
+        let wordsAt: CGFloat?
+        /// The steps' letters, as a share of the picture's width, where `wordsAt` is set.
+        let wordsSize: CGFloat
         /// Whether the storyboard's camera moves are played.
         let camera: Bool
     }
@@ -126,6 +134,8 @@ struct Storyboard {
             deviceTop: value("device_top").map { CGFloat($0) },
             background: ((block["background"] ?? board["background"]) as? String).map(Storyboard.colour),
             words: block["words"] as? Bool ?? true,
+            wordsAt: value("words_at").map { CGFloat($0) },
+            wordsSize: CGFloat(value("words_size") ?? 0.1),
             camera: block["camera"] as? Bool ?? true)
     }
 

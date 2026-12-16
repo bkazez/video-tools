@@ -39,12 +39,12 @@ func number(_ name: String, _ fallback: Double) -> Double {
 guard arguments.count > 1, !arguments[1].hasPrefix("-") else {
     fail("usage: product-video storyboard.json --frames DIR --out film.mp4 [--audio a.wav]")
 }
-let storyboard = Storyboard(path: arguments[1], bezel: text("--bezel"))
+/// The shape this run cuts: the storyboard's own, or the variant named.
+let variant = text("--variant") ?? (arguments.contains("--vertical") ? "vertical" : nil)
+let storyboard = Storyboard(path: arguments[1], bezel: text("--bezel"), variant: variant)
 storyboard.checkBeat()
 storyboard.checkWords()
-
-/// The shape this run cuts: the storyboard's own, or the variant named.
-let shape = storyboard.geometry(variant: text("--variant") ?? (arguments.contains("--vertical") ? "vertical" : nil))
+let shape = storyboard.geometry(variant: variant)
 
 if arguments.contains("--check") {
     print("the storyboard reads, and every title lands on the beat")
@@ -125,6 +125,8 @@ if places.device != nil {
 } else {
     Film.keepClear = nil
 }
+
+Film.caption = shape.wordsAt.map { ($0, shape.wordsSize) }
 
 // MARK: the frames
 

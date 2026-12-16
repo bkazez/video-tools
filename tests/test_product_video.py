@@ -98,10 +98,9 @@ def dressing(tmp):
     check("a card darkens the picture under it",
           sum(card) < sum(plain) - 30, f"{card} against {plain}")
 
-    # Halfway through the camera move the picture is magnified, so the product's
-    # own grey has been pushed off at least one edge of the frame.
-    corner = Image.open(dressed[14]).convert("RGB").getpixel((WIDTH - 4, HEIGHT))
-    check("the camera magnifies the picture", corner != (40, 44, 52), str(corner))
+    # The move goes in on the product, so the bar's close button leaves the frame.
+    moved = Image.open(dressed[14]).convert("RGB").getpixel((20, 15))
+    check("the camera magnifies the picture", not (moved[0] > 180 and moved[1] < 120), str(moved))
 
 
 def standing_in_a_room(tmp):
@@ -287,6 +286,37 @@ def turned_sideways(tmp):
     check("the Dynamic Island is on the left", left < 60 and right > 150, f"left {left}, right {right}")
 
 
+def a_variants_own_words(tmp):
+    """A variant with its own events is told by them, and `words_at` stands its
+    step in the app's empty stretch, with the picture around it untouched."""
+    from PIL import Image
+    own = tmp / "own"
+    own.mkdir()
+    frames = product(own)
+    board = storyboard(own, store={
+        "words_at": 0.25, "words_size": 0.1, "camera": False, "chrome": False,
+        "events": [{"at": 0.0, "scene": {"place": "a room"}},
+                   {"at": 1.0, "step": "Sleep on time.", "seconds": 1.0}]})
+    done = run([str(board), "--frames", str(frames), "--out", str(own / "film.mp4"),
+                "--width", "480", "--variant", "store"])
+    check("a variant with its own events makes a film", done.returncode == 0, done.stderr.strip())
+    if done.returncode != 0:
+        return
+
+    def picture(index):
+        whole = Image.open(frames / "dressed" / f"{index:05d}.png").convert("L")
+        return whole.crop((0, whole.height - HEIGHT, whole.width, whole.height))   # under the window bar
+    quiet, said = picture(3), picture(15)
+    check("the storyboard's own card is not in it", quiet.getextrema()[0] >= 40, str(quiet.getextrema()))
+    rows = [y for y in range(said.height) if said.crop((0, y, said.width, y + 1)).getextrema()[1] > 200]
+    bar = Image.open(frames / "dressed" / "00015.png").height - HEIGHT
+    middle = (bar + (rows[0] + rows[-1]) / 2) / (bar + HEIGHT) if rows else None
+    check("its step stands at words_at", middle is not None and abs(middle - 0.25) < 0.04, str(middle))
+    below = said.crop((0, said.height // 2, said.width, said.height))
+    check("with no dark band over the app", below.getextrema() == quiet.crop((0, said.height // 2, said.width, said.height)).getextrema(),
+          str(below.getextrema()))
+
+
 def refusing(tmp):
     """The film's own rule: what a viewer reads lands on the beat."""
     board = storyboard(tmp, events=[{"at": 0.0, "card": "on", "seconds": 0.4},
@@ -325,6 +355,7 @@ def main():
     in_the_phone_that_drew_it(tmp)
     every_cut(tmp)
     turned_sideways(tmp)
+    a_variants_own_words(tmp)
     refusing(tmp)
 
     if failures:
