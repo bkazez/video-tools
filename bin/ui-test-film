@@ -200,6 +200,13 @@ def bezel(recording):
     return ["--bezel", name]
 
 
+def last_picture(recording):
+    """Seconds into the recording its last picture was drawn."""
+    times = run(["ffprobe", "-v", "error", "-select_streams", "v:0", "-show_entries", "packet=pts_time", "-of", "csv=p=0",
+                 recording], capture_output=True).stdout.replace(",", " ").split()
+    return max((float(at) for at in times if at != "N/A"), default=0.0)
+
+
 def cut(storyboard, board, log, recording, variant, out, work):
     """One cut of the film (a variant, or the storyboard's own shape when None) from the recording, at `out`."""
     phone = bezel(recording)
@@ -232,9 +239,8 @@ def cut(storyboard, board, log, recording, variant, out, work):
     # It records nothing at all after the screen's last change, so a film that ends on
     # a still screen finds the recording short by that stillness: its last frame, held.
     end = log["zero"] + max(start + length * slow for start, length, slow in pieces)
-    duration = float(run(["ffprobe", "-v", "error", "-show_entries", "format=duration", "-of", "csv=p=0",
-                          recording], capture_output=True).stdout.strip() or 0)
-    still = max(0.0, end - duration) + 1
+    # Its container can claim to run on past that, so the stillness is measured from the last picture.
+    still = max(0.0, end - last_picture(recording)) + 1
     copies = "".join(f"[e{i}]" for i in range(len(pieces)))
     trims = "".join(f"[e{i}]fps={fps * slow:g},trim=start={log['zero'] + start:.3f}:duration={length * slow:.3f},"
                     f"setpts=(PTS-STARTPTS)/{slow:g}[s{i}];"

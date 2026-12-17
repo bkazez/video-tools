@@ -26,3 +26,10 @@ def test_the_store_film_is_the_apps_way_up(tmp_path, recorded, sold):
 def test_a_film_of_another_shape_is_refused():
     with pytest.raises(SystemExit, match="not the shape"):
         film.store_size(1920, 1080)
+
+
+def test_a_recording_ends_at_its_last_picture_whatever_its_container_says(tmp_path):
+    path = tmp_path / "recording.mp4"
+    subprocess.run(["ffmpeg", "-v", "error", "-f", "lavfi", "-i", "testsrc=size=64x64:rate=30:duration=1",
+                    "-f", "lavfi", "-i", "anullsrc=duration=4", "-pix_fmt", "yuv420p", path], check=True)
+    assert film.last_picture(path) == pytest.approx(29 / 30, abs=0.01)
