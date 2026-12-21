@@ -312,13 +312,13 @@ normally fine; Apple silicon decodes H.264 in hardware.
 Ben has 50-plus projects in the disk database and one open in the GUI; create or
 load by name and save with `SaveProject()` rather than closing his.
 
-**Show edit iterations directly in Resolve, not as throwaway `.mov` renders.**
-When Resolve is already open, do not render a new 200 MB preview `.mov` on every
-tweak: apply the edit, save (`SaveProject()`), switch to the Edit page
-(`resolve.OpenPage("edit")` — Color page clicks on playback), park the playhead
-just before the change (`timeline.SetCurrentTimecode(...)`), and let Ben hit
-Spacebar. Only render a deliverable file once the cut is approved (or when
-testing a post-render fade/encode that Resolve's timeline cannot play live).
+**Show edit iterations directly in Resolve unless live Fusion comps stutter.**
+When Resolve is open and playback is smooth, do not render throwaway `.mov`s on
+every tweak: apply the edit, save (`SaveProject()`), switch to the Edit page
+(`resolve.OpenPage("edit")` — Color page clicks on playback), and park the
+playhead just before the change (`timeline.SetCurrentTimecode(...)`). When 4K
+live Fusion comps (`TimeStretcher`) make Resolve playback jerky, render a single
+preview `.mov` (overwriting the previous preview so scratch never piles up).
 
 ## Reference
 
