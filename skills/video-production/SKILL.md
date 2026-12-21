@@ -82,6 +82,12 @@ Default fades look cheap for two separate reasons:
 - **Fix the source project, not the output.** Quiet renders, clipped tails, bad
   names, or loudness targets belong in the mixing/mastering project (limiter
   threshold, region bounds), never in post-patched orphan copies beside `Mixes/`.
+- **Never overwrite an open `.mov`/`.mp4` in place.** `ffmpeg -y target.mov`
+  truncates the existing inode in place; if QuickTime Player already has that
+  file open, it keeps the old cached `moov` chunk table against the new bytes
+  and plays H.264 video packets as PCM static. Always close any matching
+  QuickTime Player document first, write to a sibling `.tmp.mov`, atomically
+  `mv -f` onto the target path (new inode), and then `open -g`.
 - **Encode once from the highest-quality master** (see `hdr-footage` for HLG/HDR
   color tags and single-encode rules; `colour-grading` for measured grading and
   `frame-noise`).
