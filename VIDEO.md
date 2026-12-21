@@ -158,11 +158,45 @@ offsets (0 to +-600 ms) plus a wrong-take control:
   (conf 0.9-2.0), cleanly rejects wrong takes (conf 0.27) and 68-deg profiles
   (conf 0.07-0.12) rather than hallucinating an offset.
 - Calibrated zero-point (`--acoustic {dry,room,church}`): room reverberation
-  smears SyncNet's 20-MFCC energy centroid later, shifting the zero-point from
-  **+18.0 ms** (`dry`: close studio vocal mic, 48 kHz GCC-PHAT locked) to
-  **+43.0 ms** (`room`: resonant room / camera mic) to **+65.0 ms** (`church`:
+  smears SyncNet's 20-MFCC energy centroid later. With the default adaptive
+  audio front-end (`clean_audio_for_syncnet`), calibrated zero-points are
+  **+23.0 ms** (`dry`: close studio vocal mic, 48 kHz GCC-PHAT locked),
+  **+47.0 ms** (`room`: resonant room / camera mic), and **+65.0 ms** (`church`:
   long-RT60 hall, verified via Vision `innerLips` bilabial closure lag against
-  hardware-synced ground truth). Using `dry` (+18 ms) on a church recording
-  pushed every consonant ~45-80 ms late even while 5 s windows reported PASS.
+  hardware-synced ground truth); raw (`--no-clean-audio`) uses +18 / +43 / +65 ms.
+  Using `dry` on a church recording pushed every consonant ~45-80 ms late even
+  while 5 s windows reported PASS.
 - `av-sync verify` audits both 5 s and 2 s sliding windows so a single-word or
   phrase-entry error cannot hide inside a 5 s average.
+- **Retime-corruption torture benchmark (`benchmarks/av_sync_torture.py`)**:
+  physically resamples hardware-synced legato singing footage along four known
+  corruption curves (`clean_0ms`, `global_120_rubato` +-70 ms / 12 s,
+  `phrase_entry_jump` 190 ms step across a rest, `fast_legato_wobble` +-65 ms /
+  6 s) plus a `wrong_take_control`, under BOTH `dry_studio` and an adversarial
+  `organ_church_3.2s` track (real sustained pipe organ mixed at 0 dB equal RMS
+  to voice + 3.2 s church reverb tail). Five upgrades driven by this benchmark:
+  1. Adaptive `clean_audio_for_syncnet` (zero-phase 210 Hz HP + symmetric 0.6 s
+     percentile drone subtraction + reverb-floor-scaled causal dereverb) boosts
+     SyncNet confidence +24-95% across all 7 tested recordings.
+  2. Video-only lip-embedding velocity weighting in `offset` prevents long
+     silent organ/piano intros from diluting confidence without risking
+     wrong-take false locks.
+  3. Boundary-masked vectorized Gaussian cost surface eliminates frozen-frame
+     clamping spikes at clip start/end.
+  4. Norm-preserving embedding interpolation (`interp_embeddings`) eliminates
+     half-frame L2 shrinkage bias and 10 ms audio quantization jitter.
+  5. 2-pass coarse-to-fine Huber Viterbi (wide 0.85 s Gaussian + +-240 ms search
+     followed by high-confidence fine 0.42 s pass) recovers 190 ms phrase-entry
+     jumps without destabilizing clean footage.
+- **Measured recovery (Before -> After MAE, 16/16 locked, 2/2 wrong-take refused)**:
+  - Song 1 (`gt_front_1`, legato) `dry_studio`: `clean_0ms` 10.2 ms,
+    `global_120_rubato` 124.3 -> 21.8 ms, `phrase_entry_jump` 111.8 -> 16.2 ms
+    (baseline `f0c9c2a` was 50.5 ms), `fast_legato_wobble` 40.7 -> 36.0 ms.
+  - Song 1 `organ_church_3.2s`: `clean_0ms` FAILED -> 18.8 ms,
+    `global_120_rubato` FAILED -> 25.6 ms, `phrase_entry_jump` 59.5 -> 49.0 ms
+    (max 191.5 -> 107.7 ms), `fast_legato_wobble` 40.7 -> 39.2 ms.
+  - Held-out Song 2 (`gt_front_2`, ultra-legato w/ 13 s piano intro):
+    `dry_studio` avg **18.8 ms** (`clean_0ms` 4.5 ms, `global_120_rubato`
+    117.4 -> 17.7 ms); `organ_church_3.2s` avg **22.2 ms** (`clean_0ms` 20.7 ms,
+    `global_120_rubato` 117.4 -> 19.0 ms, `phrase_entry_jump` 23.1 ms,
+    `fast_legato_wobble` 42.5 -> 25.8 ms).

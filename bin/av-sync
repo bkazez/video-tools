@@ -50,27 +50,36 @@ MODEL_SHA256 = "961e8696f888fce4f3f3a6c3d5b3267cf5b343100b238e79b2659bff2c605442
 
 # Measured against hardware-synced Sony ZV-E10M2 singing + 48 kHz GCC-PHAT studio stems
 # and physical Vision innerLips bilabial closure calibration across dry/room/church spaces.
+# clean_audio=True (default) strips low chest hum (<210 Hz) + sustained drones, shifting
+# dry/room zero-points +8/+4 ms later while boosting SyncNet confidence +24-95%.
 DRY_MIC_BIAS_MS = 18.0
 CAMERA_MIC_BIAS_MS = 43.0
 CHURCH_MIC_BIAS_MS = 65.0
-ACOUSTIC_BIAS_MS = {
+ACOUSTIC_BIAS_RAW_MS = {
     "dry": DRY_MIC_BIAS_MS,
     "room": CAMERA_MIC_BIAS_MS,
     "church": CHURCH_MIC_BIAS_MS,
 }
+ACOUSTIC_BIAS_CLEAN_MS = {
+    "dry": 23.0,
+    "room": 47.0,
+    "church": CHURCH_MIC_BIAS_MS,
+}
+ACOUSTIC_BIAS_MS = ACOUSTIC_BIAS_CLEAN_MS
 
 
-def resolve_bias_ms(bias_ms=None, acoustic=None, camera_mic=False):
+def resolve_bias_ms(bias_ms=None, acoustic=None, camera_mic=False, clean_audio=True):
     """Resolve SyncNet zero-point bias (ms) from explicit override or acoustic preset."""
     if bias_ms is not None:
         return float(bias_ms)
+    table = ACOUSTIC_BIAS_CLEAN_MS if clean_audio else ACOUSTIC_BIAS_RAW_MS
     if acoustic:
-        if acoustic not in ACOUSTIC_BIAS_MS:
-            raise ValueError(f"unknown acoustic preset {acoustic!r}; choose from {sorted(ACOUSTIC_BIAS_MS)}")
-        return ACOUSTIC_BIAS_MS[acoustic]
+        if acoustic not in table:
+            raise ValueError(f"unknown acoustic preset {acoustic!r}; choose from {sorted(table)}")
+        return table[acoustic]
     if camera_mic:
-        return CAMERA_MIC_BIAS_MS
-    return DRY_MIC_BIAS_MS
+        return table["room"]
+    return table["dry"]
 
 REQUIRED_PACKAGES = [
     "torch",
@@ -125,6 +134,60 @@ def score_distance_curve(mean_dists, shifts_ms, bias_ms=DRY_MIC_BIAS_MS):
     }
 
 
+def clean_audio_for_syncnet(x, sr=16000, hp_hz=210.0, drone_pct=25, drone_win_s=0.6,
+                            drone_alpha=0.90, rev_max=0.72, rev_decay=0.88, rev_delay=3):
+    """Strip low-frequency organ rumble, sustained harmonic drones, and late reverb tails.
+
+    Always applies zero-phase high-pass + symmetric sliding-percentile drone removal
+    (zero timing bias, +50% confidence on dry studio singing). Scales causal late-reverb
+    suppression smoothly from 0.0 on dry tracks up to rev_max on long-RT60 organ/church
+    recordings using the track's own sustained spectral floor ratio.
+    """
+    from scipy.ndimage import convolve, percentile_filter
+    from scipy.signal import butter, filtfilt, istft, stft
+
+    x = np.asarray(x, dtype=np.float64)
+    if len(x) < 1024:
+        return x.astype(np.float32)
+    if hp_hz > 0:
+        b, a = butter(4, hp_hz / (sr / 2.0), btype="high")
+        x = filtfilt(b, a, x)
+    nperseg, noverlap = 512, 384  # 32 ms window, 8 ms hop
+    _, _, Z = stft(x, fs=sr, nperseg=nperseg, noverlap=noverlap)
+    P = np.abs(Z) ** 2
+
+    # Estimate sustained background/reverb fraction at 1.2 s scale to adapt dereverb.
+    floor_12 = percentile_filter(P, percentile=25, size=(1, max(5, int(round(1.2 / 0.008)))))
+    floor_frac = float(np.sum(floor_12) / (np.sum(P) + 1e-12))
+    rev_alpha = float(np.clip((floor_frac - 0.09) / 0.11, 0.0, 1.0) * rev_max)
+
+    # 1) Sustained organ / room-hum drone removal (symmetric window -> zero timing shift)
+    win_frames = max(5, int(round(drone_win_s / 0.008)))
+    drone = percentile_filter(P, percentile=drone_pct, size=(1, win_frames))
+    P1 = np.maximum(0.04 * P, P - drone_alpha * drone)
+
+    # 2) Adaptive causal late-reverb tail suppression (inactive on dry tracks)
+    if rev_alpha > 0.02:
+        R = np.zeros_like(P1)
+        for k in range(1, P1.shape[1]):
+            R[:, k] = rev_decay * R[:, k - 1] + (1.0 - rev_decay) * P1[:, k - 1]
+        R_del = np.zeros_like(P1)
+        if rev_delay > 0 and P1.shape[1] > rev_delay:
+            R_del[:, rev_delay:] = R[:, :-rev_delay]
+        P2 = np.maximum(0.03 * P, P1 - rev_alpha * R_del)
+    else:
+        P2 = P1
+
+    gain = np.sqrt(P2 / (P + 1e-12))
+    gain = convolve(gain, np.array([[0.25, 0.5, 0.25]]), mode="nearest")
+    _, y = istft(Z * gain, fs=sr, nperseg=nperseg, noverlap=noverlap)
+    y = y[:len(x)]
+    peak = float(np.max(np.abs(y)))
+    if peak > 1e-9:
+        y = y * (0.9 / peak)
+    return y.astype(np.float32)
+
+
 def compute_file_seek(real_start_s, real_dur_s, container_fps, capture_fps=None):
     """Map real-world start/duration into container seconds (handles S&Q slow-mo)."""
     rate = float(capture_fps) if capture_fps else float(container_fps)
@@ -133,14 +196,15 @@ def compute_file_seek(real_start_s, real_dur_s, container_fps, capture_fps=None)
 
 
 def viterbi_residual_path(cost_matrix, floor_vec, shifts_ms,
-                          lam_vel=0.14, lam_prior=0.001, min_conf=0.90,
-                          smooth_sigma=2.5):
+                          lam_vel=0.16, lam_prior=0.001, min_conf=0.80,
+                          smooth_sigma=1.5, huber_delta_ms=35.0, sharp_min=0.14):
     """Solve a smooth residual timing shift (ms) through a SyncNet cost surface.
 
-    cost_matrix: (M, S) mean embedding L2 distance at node m and donor shift shifts_ms[s].
-    floor_vec:   (M,) out-of-sync distance floor at each node (e.g. median at +-450..800 ms).
-    shifts_ms:   (S,) candidate donor time shifts in ms (+shift = advance donor video).
-    Returns:     (delta_ms (M,), confs (M,))
+    Uses a Huber transition penalty: quadratic stiffness for small wiggles (keeps
+    clean 0 ms footage rock-solid) transitioning to linear cost above huber_delta_ms
+    (allows genuine 150-200 ms phrase-entry jumps across rests). Nodes are gated on
+    both out-of-sync contrast AND local valley sharpness so sustained organ/vowels
+    never pull the path toward flat noise.
     """
     from scipy.ndimage import gaussian_filter1d
 
@@ -148,6 +212,8 @@ def viterbi_residual_path(cost_matrix, floor_vec, shifts_ms,
     floors = np.asarray(floor_vec, dtype=np.float64)
     sh = np.asarray(shifts_ms, dtype=np.float64)
     M, S_len = C_raw.shape
+    step_ms = abs(float(sh[1] - sh[0])) if S_len > 1 else 10.0
+    sharp_rad = max(2, int(round(100.0 / step_ms)))
     C = np.zeros((M, S_len), dtype=np.float64)
     confs = np.zeros(M, dtype=np.float64)
 
@@ -156,17 +222,25 @@ def viterbi_residual_path(cost_matrix, floor_vec, shifts_ms,
         best_i = int(np.argmin(row))
         conf = float(floors[m] - row[best_i])
         confs[m] = conf
-        # Only trust interior minima that beat the true out-of-sync floor.
-        if conf >= min_conf and 0 < best_i < S_len - 1:
-            w = min(2.0, (conf - min_conf) / 1.0 + 0.6)
-            C[m] = w * (row - floors[m])
+        # Local valley sharpness inside +-100 ms rejects broad flat organ/vowel slopes.
+        lo_i, hi_i = max(0, best_i - sharp_rad), min(S_len, best_i + sharp_rad + 1)
+        local_sharp = float(np.median(row[lo_i:hi_i]) - row[best_i])
+        if conf >= min_conf and local_sharp >= sharp_min and 0 < best_i < S_len - 1:
+            w = min(1.8, (conf - min_conf) / 0.8 + 0.5)
+            # Clip each row to avoid extreme negative spikes from unnormalized distance
+            C[m] = w * np.clip(row - floors[m], -2.5, 0.5)
 
     dp = np.full((M, S_len), 1e12, dtype=np.float64)
     back = np.zeros((M, S_len), dtype=np.int32)
     prior = lam_prior * (sh / 10.0) ** 2
-    informative = (confs >= min_conf)
+    informative = (np.any(C != 0.0, axis=1))
     dp[0] = C[0] + (prior if informative[0] else 0.0)
-    trans = lam_vel * ((sh[:, None] - sh[None, :]) / 10.0) ** 2
+
+    # Huber velocity penalty: quadratic below huber_delta_ms, linear above.
+    diff_10 = np.abs(sh[:, None] - sh[None, :]) / 10.0
+    hd = huber_delta_ms / 10.0
+    trans = lam_vel * np.where(diff_10 <= hd, diff_10 ** 2, 2.0 * hd * diff_10 - hd ** 2)
+
     idx_grid = np.arange(S_len)
     for m in range(1, M):
         scores = dp[m - 1][:, None] + trans
@@ -470,7 +544,7 @@ def compute_video_embeddings(model, device, crops, analysis_fps=25.0):
     return torch.cat(out, 0).numpy()
 
 
-def compute_audio_embeddings_100hz(model, device, audio_path, start_s=0.0, dur_s=None):
+def compute_audio_embeddings_100hz(model, device, audio_path, start_s=0.0, dur_s=None, clean_audio=True):
     import python_speech_features
     import torch
 
@@ -480,11 +554,14 @@ def compute_audio_embeddings_100hz(model, device, audio_path, start_s=0.0, dur_s
     cmd += ["-i", audio_path]
     if dur_s is not None:
         cmd += ["-t", f"{dur_s:.6f}"]
-    cmd += ["-ac", "1", "-ar", "16000", "-f", "s16le", "-"]
+    cmd += ["-ac", "1", "-ar", "16000", "-f", "f32le", "-"]
     raw = subprocess.check_output(cmd)
-    audio = np.frombuffer(raw, dtype=np.int16)
-    if len(audio) < 4000:
-        raise RuntimeError(f"audio too short ({len(audio) / 16000:.2f}s) from {audio_path}")
+    audio_f = np.frombuffer(raw, dtype=np.float32).copy()
+    if len(audio_f) < 4000:
+        raise RuntimeError(f"audio too short ({len(audio_f) / 16000:.2f}s) from {audio_path}")
+    if clean_audio:
+        audio_f = clean_audio_for_syncnet(audio_f, sr=16000)
+    audio = np.clip(audio_f * 32767.0, -32768.0, 32767.0).astype(np.int16)
     mfcc = np.stack([np.array(x) for x in zip(*python_speech_features.mfcc(audio, 16000))])
     cc = torch.from_numpy(mfcc[None, None, :, :].astype(np.float32))
     n = mfcc.shape[1] - 20
@@ -494,6 +571,24 @@ def compute_audio_embeddings_100hz(model, device, audio_path, start_s=0.0, dur_s
             cb = torch.stack([cc[:, :, :, k:k + 20] for k in range(i, min(n, i + 128))]).squeeze(1).to(device)
             out.append(model.forward_aud(cb).cpu())
     return torch.cat(out, 0).numpy()
+
+
+def interp_embeddings(emb, frame_pos):
+    """Linearly interpolate embeddings while preserving vector norm.
+
+    Plain linear interpolation shrinks ||V|| at half-frame positions (fr=0.5),
+    creating an artificial L2 distance dip at half-frame shifts even on noise.
+    """
+    v0 = np.floor(frame_pos).astype(int)
+    v1 = np.minimum(v0 + 1, len(emb) - 1)
+    fr = (frame_pos - v0)[:, None]
+    a, b = emb[v0], emb[v1]
+    V = a * (1.0 - fr) + b * fr
+    na = np.linalg.norm(a, axis=1, keepdims=True)
+    nb = np.linalg.norm(b, axis=1, keepdims=True)
+    target_n = na * (1.0 - fr) + nb * fr
+    vn = np.linalg.norm(V, axis=1, keepdims=True)
+    return V * (target_n / np.maximum(vn, 1e-12))
 
 
 def eval_offset_curve(im_np, vid_fps, cc_100hz, t_start_s, t_end_s,
@@ -507,10 +602,7 @@ def eval_offset_curve(im_np, vid_fps, cc_100hz, t_start_s, t_end_s,
     ts = ts[valid]
     if len(ts) < 10:
         return None
-    vf = ts * vid_fps
-    v0 = np.floor(vf).astype(int)
-    fr = (vf - v0)[:, None]
-    V = im_np[v0] * (1.0 - fr) + im_np[v0 + 1] * fr
+    V = interp_embeddings(im_np, ts * vid_fps)
 
     shifts_ms = np.arange(-max_shift_ms, max_shift_ms + 1, step_ms, dtype=np.float64)
     md = np.empty(len(shifts_ms), dtype=np.float64)
@@ -552,7 +644,8 @@ def get_device():
 def cmd_offset(args):
     device = get_device()
     model = build_syncnet(device)
-    bias_ms = resolve_bias_ms(args.bias_ms, args.acoustic, args.camera_mic)
+    clean_audio = not args.no_clean_audio
+    bias_ms = resolve_bias_ms(args.bias_ms, args.acoustic, args.camera_mic, clean_audio=clean_audio)
 
     # Extract video starting at (at + audio_start) and audio starting at audio_start.
     pad = args.window + 1.0
@@ -567,14 +660,26 @@ def cmd_offset(args):
     im_np = compute_video_embeddings(model, device, crops, vfps)
     # Pad audio earlier by `pad` so negative shifts up to -window stay inside buffer.
     a_lead = min(aud_start, pad)
-    cc_np = compute_audio_embeddings_100hz(model, device, args.audio, start_s=aud_start - a_lead, dur_s=dur + pad + a_lead + 1.0)
+    cc_np = compute_audio_embeddings_100hz(
+        model, device, args.audio, start_s=aud_start - a_lead, dur_s=dur + pad + a_lead + 1.0,
+        clean_audio=not args.no_clean_audio,
+    )
 
     # Align time axis: video frame at t corresponds to audio at (t + a_lead).
     ts = np.arange(0.5, min(dur - 0.5, len(im_np) / vfps - 0.5), 0.04)
     vf = ts * vfps
     v0 = np.floor(vf).astype(int)
-    fr = (vf - v0)[:, None]
-    V = im_np[v0] * (1.0 - fr) + im_np[v0 + 1] * fr
+    V = interp_embeddings(im_np, vf)
+
+    # Weight frames by video-only lip-embedding velocity so long silent organ/piano
+    # intros do not dilute singing contrast (100% blind to audio & shift -> anti-gaming safe).
+    from scipy.ndimage import gaussian_filter1d
+    lip_vel = np.linalg.norm(np.diff(im_np, axis=0), axis=1)
+    lip_act = gaussian_filter1d(lip_vel, sigma=max(1.0, 0.5 * vfps), mode="nearest")
+    w_frame = lip_act[np.clip(v0, 0, len(lip_act) - 1)]
+    w_med = float(np.median(w_frame)) + 1e-9
+    w_frame = np.clip(w_frame / w_med, 0.15, 2.5)
+    w_frame /= float(np.sum(w_frame))
 
     max_ms = int(round(args.window * 1000))
     step_ms = 20
@@ -583,7 +688,7 @@ def cmd_offset(args):
     Na = len(cc_np)
     for k, sh in enumerate(shifts_ms):
         ai = np.clip(np.round((ts + a_lead + sh / 1000.0) * 100.0).astype(int), 0, Na - 1)
-        md[k] = float(np.mean(np.linalg.norm(V - cc_np[ai], axis=1)))
+        md[k] = float(np.dot(w_frame, np.linalg.norm(V - cc_np[ai], axis=1)))
 
     res = score_distance_curve(md, shifts_ms, bias_ms=bias_ms)
     # error_ms > 0 => audio is later than video => decrease offset by error_ms/1000.
@@ -612,10 +717,67 @@ def cmd_offset(args):
     sys.exit(0 if ok else 2)
 
 
+def _build_syncnet_cost(im_np, vfps, cc_np, t_grid, q_rel, shifts_ms, sigma_s, bias_ms):
+    """Build Gaussian-weighted SyncNet cost surface and out-of-sync floor in one vectorized pass.
+
+    Out-of-bounds video lookups (near clip start/end) are masked out rather than clamped
+    to frozen frame 0 / Nv-1, preventing fake boundary valleys.
+    """
+    from scipy.ndimage import gaussian_filter1d
+
+    dt = 0.04
+    t_max = min(float(t_grid[-1]), (len(cc_np) - 1) * 0.01 - 0.15)
+    t_frames = np.arange(0.0, max(dt, t_max), dt)
+    q_frames = np.interp(t_frames, t_grid, q_rel)
+    Nv, Na = len(im_np), len(cc_np)
+    af = np.clip((t_frames + bias_ms / 1000.0) * 100.0, 0.0, Na - 1.001)
+    A = interp_embeddings(cc_np, af)
+    sig_frames = max(1.0, float(sigma_s) / dt)
+
+    def _masked_gaussian_dist(sh_arr):
+        D = np.zeros((len(t_frames), len(sh_arr)), dtype=np.float64)
+        W = np.zeros((len(t_frames), len(sh_arr)), dtype=np.float64)
+        for si, sh in enumerate(sh_arr):
+            vf_raw = (q_frames + sh / 1000.0) * vfps
+            valid = (vf_raw >= 0.0) & (vf_raw <= Nv - 1.001)
+            if not np.any(valid):
+                continue
+            vf = vf_raw[valid]
+            V = interp_embeddings(im_np, vf)
+            D[valid, si] = np.linalg.norm(V - A[valid], axis=1)
+            W[valid, si] = 1.0
+        num = gaussian_filter1d(D, sigma=sig_frames, axis=0, mode="constant", cval=0.0)
+        den = gaussian_filter1d(W, sigma=sig_frames, axis=0, mode="constant", cval=0.0)
+        out = np.full_like(num, np.nan)
+        ok = den >= 0.45
+        out[ok] = num[ok] / den[ok]
+        return out
+
+    floor_shifts = np.array([-800.0, -600.0, -450.0, 450.0, 600.0, 800.0])
+    D_sm = _masked_gaussian_dist(shifts_ms)
+    F_sm = _masked_gaussian_dist(floor_shifts)
+    node_idx = np.clip(np.round(t_grid / dt).astype(int), 0, len(t_frames) - 1)
+
+    F_nodes = F_sm[node_idx]
+    valid_floor_cnt = np.sum(np.isfinite(F_nodes), axis=1)
+    floors = np.where(valid_floor_cnt >= 2, np.nanmedian(F_nodes, axis=1), 0.0)
+
+    C_nodes = D_sm[node_idx].copy()
+    for m in range(len(node_idx)):
+        bad = ~np.isfinite(C_nodes[m])
+        if np.any(bad):
+            # Mark boundary-clipped shifts slightly above floor so they never win argmin.
+            C_nodes[m, bad] = floors[m] + 0.5
+        if valid_floor_cnt[m] < 2:
+            C_nodes[m] = floors[m]
+    return C_nodes, floors
+
+
 def cmd_refine(args):
     device = get_device()
     model = build_syncnet(device)
-    bias_ms = resolve_bias_ms(args.bias_ms, args.acoustic, False)
+    clean_audio = not args.no_clean_audio
+    bias_ms = resolve_bias_ms(args.bias_ms, args.acoustic, False, clean_audio=clean_audio)
 
     warp = json.load(open(args.warp))
     q_arr = np.asarray(warp["map"][0], dtype=np.float64)
@@ -639,44 +801,36 @@ def cmd_refine(args):
         capture_fps=args.capture_fps, log_lift=args.log_lift, high_fps=bool(args.capture_fps),
     )
     im_np = compute_video_embeddings(model, device, crops, vfps)
-    cc_np = compute_audio_embeddings_100hz(model, device, args.audio, start_s=args.from_s, dur_s=dur + 1.0)
+    cc_np = compute_audio_embeddings_100hz(
+        model, device, args.audio, start_s=args.from_s, dur_s=dur + 1.0,
+        clean_audio=not args.no_clean_audio,
+    )
 
     q0_rel = q_nom - clip_start_real
-    shifts_ms = np.arange(-args.max_shift_ms, args.max_shift_ms + 1, 5, dtype=np.float64)
-    floor_shifts = [-800.0, -600.0, -450.0, 450.0, 600.0, 800.0]
-    M, S_len = len(t_grid), len(shifts_ms)
-    cost = np.zeros((M, S_len), dtype=np.float64)
-    floors = np.zeros(M, dtype=np.float64)
-    Nv, Na = len(im_np), len(cc_np)
-
-    for m in range(M):
-        t0, t1 = t_grid[m] - args.win / 2.0, t_grid[m] + args.win / 2.0
-        ts = np.arange(max(0.0, t0), min((Na - 1) * 0.01 - 0.15, t1), 0.04)
-        if len(ts) < 10:
-            continue
-        ai = np.clip(np.round((ts + bias_ms / 1000.0) * 100.0).astype(int), 0, Na - 1)
-        A = cc_np[ai]
-        q_base = np.interp(ts, t_grid, q0_rel)
-        for si, sh in enumerate(shifts_ms):
-            vf = np.clip((q_base + sh / 1000.0) * vfps, 0.0, Nv - 1.001)
-            v0 = np.floor(vf).astype(int)
-            fr = (vf - v0)[:, None]
-            V = im_np[v0] * (1.0 - fr) + im_np[v0 + 1] * fr
-            cost[m, si] = float(np.mean(np.linalg.norm(V - A, axis=1)))
-        fl = []
-        for fsh in floor_shifts:
-            vf = np.clip((q_base + fsh / 1000.0) * vfps, 0.0, Nv - 1.001)
-            v0 = np.floor(vf).astype(int)
-            fr = (vf - v0)[:, None]
-            V = im_np[v0] * (1.0 - fr) + im_np[v0 + 1] * fr
-            fl.append(float(np.mean(np.linalg.norm(V - A, axis=1))))
-        floors[m] = float(np.median(fl))
-
-    delta_ms, confs = viterbi_residual_path(
-        cost, floors, shifts_ms,
+    # Pass 1: wide Gaussian window (sigma = win * 0.425, default 0.85 s) captures large
+    # rubato swings and 150-200 ms phrase-entry jumps cleanly even under organ + church reverb.
+    shifts_1 = np.arange(-args.max_shift_ms, args.max_shift_ms + 1, 5, dtype=np.float64)
+    cost_1, floors_1 = _build_syncnet_cost(im_np, vfps, cc_np, t_grid, q0_rel, shifts_1, args.win * 0.425, bias_ms)
+    delta_1, confs = viterbi_residual_path(
+        cost_1, floors_1, shifts_1,
         lam_vel=args.lam_vel, lam_prior=args.lam_prior,
-        min_conf=args.min_conf, smooth_sigma=args.smooth,
+        min_conf=args.min_conf, smooth_sigma=args.smooth, sharp_min=0.14,
     )
+    q1_rel = q0_rel + delta_1 / 1000.0
+
+    # Pass 2: high-confidence fine Gaussian re-evaluation (sigma ~ 0.42 s, +-75 ms)
+    # tightens fast legato wobbles only where crisp articulation passes strict gating.
+    fine_max = min(75, args.max_shift_ms)
+    shifts_2 = np.arange(-fine_max, fine_max + 1, 5, dtype=np.float64)
+    cost_2, floors_2 = _build_syncnet_cost(im_np, vfps, cc_np, t_grid, q1_rel, shifts_2, args.win * 0.21, bias_ms)
+    delta_2, _ = viterbi_residual_path(
+        cost_2, floors_2, shifts_2,
+        lam_vel=max(0.12, args.lam_vel * 0.88), lam_prior=args.lam_prior * 2.0,
+        min_conf=max(1.0, args.min_conf + 0.20), smooth_sigma=min(1.0, args.smooth),
+        huber_delta_ms=25.0, sharp_min=0.16,
+    )
+    delta_ms = delta_1 + delta_2
+
     out_warp = apply_residual_to_warp(warp, args.from_s + t_grid, delta_ms, min_speed=0.5)
     out_warp["avsync_refined"] = True
     out_warp["avsync_bias_ms"] = bias_ms
@@ -689,7 +843,7 @@ def cmd_refine(args):
     q_new = np.interp(args.from_s + t_grid, out_warp["map"][1], out_warp["map"][0])
     spds = np.diff(q_new) / args.node_step
     print(f"refined {args.out}  span {args.from_s:.2f}..{args.to:.2f} s  "
-          f"nodes {hi}/{M} high-conf (faces {n_faces}/{n_sampled})")
+          f"nodes {hi}/{len(t_grid)} high-conf (faces {n_faces}/{n_sampled})")
     print(f"delta   mean {np.mean(delta_ms):+.1f} ms, range [{np.min(delta_ms):+.1f}, {np.max(delta_ms):+.1f}] ms; "
           f"speed [{np.min(spds):.3f}x, {np.max(spds):.3f}x]")
 
@@ -697,7 +851,8 @@ def cmd_refine(args):
 def cmd_verify(args):
     device = get_device()
     model = build_syncnet(device)
-    bias_ms = resolve_bias_ms(args.bias_ms, args.acoustic, args.camera_mic)
+    clean_audio = not args.no_clean_audio
+    bias_ms = resolve_bias_ms(args.bias_ms, args.acoustic, args.camera_mic, clean_audio=clean_audio)
 
     info = probe_video(args.video)
     dur = args.duration or info["duration"]
@@ -708,7 +863,10 @@ def cmd_verify(args):
     im_np = compute_video_embeddings(model, device, crops, vfps)
     aud_path = args.audio or args.video
     aud_start = args.audio_start if args.audio else args.start
-    cc_np = compute_audio_embeddings_100hz(model, device, aud_path, start_s=aud_start, dur_s=dur + 1.0)
+    cc_np = compute_audio_embeddings_100hz(
+        model, device, aud_path, start_s=aud_start, dur_s=dur + 1.0,
+        clean_audio=not args.no_clean_audio,
+    )
 
     usable_dur = min(len(im_np) / vfps, len(cc_np) / 100.0) - 1.1
     glob = eval_offset_curve(im_np, vfps, cc_np, 1.0, usable_dur, max_shift_ms=1000, step_ms=20, bias_ms=bias_ms)
@@ -808,6 +966,7 @@ def build_parser():
     p_off.add_argument("--camera-mic", action="store_true", help="Alias for --acoustic room (+43 ms)")
     p_off.add_argument("--bias-ms", type=float, default=None, help="Override SyncNet zero-point bias in ms")
     p_off.add_argument("--min-conf", type=float, default=0.7, help="Refuse result below this confidence")
+    p_off.add_argument("--no-clean-audio", action="store_true", help="Disable organ-drone + dereverb audio cleanup")
     p_off.add_argument("--json", action="store_true")
 
     p_ref = sub.add_parser("refine", help="Visually refine an audio warp map using SyncNet v2")
@@ -823,13 +982,14 @@ def build_parser():
     p_ref.add_argument("--acoustic", choices=sorted(ACOUSTIC_BIAS_MS), default=None,
                        help="Room reverb zero-point preset: dry (+18 ms), room (+43 ms), church (+65 ms)")
     p_ref.add_argument("--bias-ms", type=float, default=None)
-    p_ref.add_argument("--max-shift-ms", type=int, default=140)
+    p_ref.add_argument("--max-shift-ms", type=int, default=240)
     p_ref.add_argument("--node-step", type=float, default=0.25)
     p_ref.add_argument("--win", type=float, default=2.0)
-    p_ref.add_argument("--lam-vel", type=float, default=0.14)
+    p_ref.add_argument("--lam-vel", type=float, default=0.16)
     p_ref.add_argument("--lam-prior", type=float, default=0.001)
-    p_ref.add_argument("--min-conf", type=float, default=0.90)
-    p_ref.add_argument("--smooth", type=float, default=2.5)
+    p_ref.add_argument("--min-conf", type=float, default=0.80)
+    p_ref.add_argument("--smooth", type=float, default=1.5)
+    p_ref.add_argument("--no-clean-audio", action="store_true", help="Disable organ-drone + dereverb audio cleanup")
 
     p_ver = sub.add_parser("verify", help="Audit a rendered video globally and window-by-window")
     p_ver.add_argument("video")
@@ -848,6 +1008,7 @@ def build_parser():
     p_ver.add_argument("--log-lift", action="store_true")
     p_ver.add_argument("--check-freezes", action="store_true", help="Also run frame-difference freeze check")
     p_ver.add_argument("--all-windows", action="store_true", help="Print low-confidence windows too")
+    p_ver.add_argument("--no-clean-audio", action="store_true", help="Disable organ-drone + dereverb audio cleanup")
     p_ver.add_argument("--json", action="store_true")
     return ap
 

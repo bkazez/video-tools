@@ -86,6 +86,20 @@ def test_viterbi_residual_path_clean_control_and_planted_drift():
     assert np.mean(np.abs(d_rec[active] - true_err[active])) < 6.0
 
 
+    # 3) Planted 190 ms phrase-entry step jump across a rest (Huber linear tail must follow)
+    shifts_wide = np.arange(-240, 241, 5, dtype=np.float64)
+    true_step = np.where(t < 14.0, 90.0, -100.0)
+    cost_step = np.full((M, len(shifts_wide)), 8.0)
+    for m in range(M):
+        if 48 <= m < 60:
+            cost_step[m] = 7.95  # uninformative organ/breath interlude
+        else:
+            cost_step[m] = 8.0 - 2.2 * np.exp(-0.5 * ((shifts_wide - true_step[m]) / 45.0) ** 2)
+    d_step, _ = av.viterbi_residual_path(cost_step, floors, shifts_wide)
+    act_step = (t < 11.5) | (t > 16.0)
+    assert np.mean(np.abs(d_step[act_step] - true_step[act_step])) < 10.0
+
+
 def test_apply_residual_to_warp_preserves_monotonicity_and_bounds():
     ref = np.linspace(0.0, 40.0, 401)
     qry = ref * 1.0
@@ -105,9 +119,58 @@ def test_apply_residual_to_warp_preserves_monotonicity_and_bounds():
 
 
 def test_resolve_bias_ms_presets_and_overrides():
-    assert av.resolve_bias_ms() == av.DRY_MIC_BIAS_MS
-    assert av.resolve_bias_ms(camera_mic=True) == av.CAMERA_MIC_BIAS_MS
-    assert av.resolve_bias_ms(acoustic="dry") == 18.0
-    assert av.resolve_bias_ms(acoustic="room") == 43.0
+    # Default clean_audio=True presets
+    assert av.resolve_bias_ms() == 23.0
+    assert av.resolve_bias_ms(camera_mic=True) == 47.0
+    assert av.resolve_bias_ms(acoustic="dry") == 23.0
+    assert av.resolve_bias_ms(acoustic="room") == 47.0
     assert av.resolve_bias_ms(acoustic="church") == 65.0
+    # Raw (--no-clean-audio) presets
+    assert av.resolve_bias_ms(clean_audio=False) == 18.0
+    assert av.resolve_bias_ms(camera_mic=True, clean_audio=False) == 43.0
+    assert av.resolve_bias_ms(acoustic="church", clean_audio=False) == 65.0
+    # Explicit override always wins
     assert av.resolve_bias_ms(bias_ms=52.5, acoustic="church") == 52.5
+
+
+def test_clean_audio_for_syncnet_suppresses_organ_drone_preserves_vocal_transients():
+    sr = 16000
+    t = np.arange(sr * 3, dtype=np.float64) / sr
+    # Steady pipe organ drone (150 Hz pedal + 440 Hz chord) + intermittent 1600 Hz vocal bursts
+    drone = 0.5 * np.sin(2.0 * np.pi * 150.0 * t) + 0.4 * np.sin(2.0 * np.pi * 440.0 * t)
+    burst_env = ((t > 1.0) & (t < 1.25)) | ((t > 2.0) & (t < 2.25))
+    voice = 0.35 * burst_env.astype(np.float64) * np.sin(2.0 * np.pi * 1600.0 * t)
+    mix = (drone + voice).astype(np.float32)
+
+    cleaned = av.clean_audio_for_syncnet(mix, sr=sr)
+    assert len(cleaned) == len(mix)
+    assert np.all(np.isfinite(cleaned))
+    # Voice-to-drone power ratio must rise dramatically after cleanup
+    raw_ratio = np.mean(mix[burst_env] ** 2) / (np.mean(mix[~burst_env] ** 2) + 1e-12)
+    clean_ratio = np.mean(cleaned[burst_env] ** 2) / (np.mean(cleaned[~burst_env] ** 2) + 1e-12)
+    assert clean_ratio > raw_ratio * 3.0, f"expected >3x burst-to-drone gain, got {clean_ratio/raw_ratio:.2f}x"
+
+
+def test_build_syncnet_cost_does_not_create_fake_boundary_valleys():
+    """Out-of-bounds video lookups near t=0 / t=end must not clamp to frame 0 and fire false conf."""
+    rng = np.random.default_rng(7)
+    vfps = 25.0
+    im_np = rng.standard_normal((250, 32))  # 10 s video
+    cc_np = rng.standard_normal((1000, 32))  # 10 s audio at 100 Hz
+    t_grid = np.arange(0.0, 9.5, 0.25)
+    shifts_ms = np.arange(-200, 201, 20, dtype=np.float64)
+
+    # 1) Uncorrelated noise stays near-zero conf even at boundaries
+    cost, floors = av._build_syncnet_cost(im_np, vfps, cc_np, t_grid, t_grid, shifts_ms, sigma_s=0.6, bias_ms=0.0)
+    confs = floors - np.min(cost, axis=1)
+    assert np.all(np.isfinite(cost)) and np.all(np.isfinite(floors))
+    assert np.max(confs) < 0.8, f"uncorrelated boundary noise produced fake conf: {np.max(confs):.2f}"
+
+    # 2) Extreme frame 0 / N-1 must not be repeatedly clamped into negative/positive floor shifts at t=0/end
+    im_edge = im_np.copy()
+    im_edge[0] = 50.0
+    im_edge[-1] = -50.0
+    cost_e, floors_e = av._build_syncnet_cost(im_edge, vfps, cc_np, t_grid, t_grid, shifts_ms, sigma_s=0.6, bias_ms=0.0)
+    confs_e = floors_e - np.min(cost_e, axis=1)
+    # Without masking, clamping frame 0 across negative floor shifts gives confs_e[0] > 100.
+    assert confs_e[0] < 3.0 and confs_e[-1] < 3.0, f"edge clamping blew up boundary conf: {confs_e[0]:.1f}, {confs_e[-1]:.1f}"
