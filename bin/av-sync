@@ -48,9 +48,29 @@ MODEL_PATH = os.path.join(CACHE_DIR, "syncnet_v2.model")
 MODEL_URL = "https://huggingface.co/lithiumice/syncnet/resolve/main/syncnet_v2.model"
 MODEL_SHA256 = "961e8696f888fce4f3f3a6c3d5b3267cf5b343100b238e79b2659bff2c605442"
 
-# Measured against hardware-synced Sony ZV-E10M2 singing + 48 kHz GCC-PHAT studio stems.
+# Measured against hardware-synced Sony ZV-E10M2 singing + 48 kHz GCC-PHAT studio stems
+# and physical Vision innerLips bilabial closure calibration across dry/room/church spaces.
 DRY_MIC_BIAS_MS = 18.0
 CAMERA_MIC_BIAS_MS = 43.0
+CHURCH_MIC_BIAS_MS = 65.0
+ACOUSTIC_BIAS_MS = {
+    "dry": DRY_MIC_BIAS_MS,
+    "room": CAMERA_MIC_BIAS_MS,
+    "church": CHURCH_MIC_BIAS_MS,
+}
+
+
+def resolve_bias_ms(bias_ms=None, acoustic=None, camera_mic=False):
+    """Resolve SyncNet zero-point bias (ms) from explicit override or acoustic preset."""
+    if bias_ms is not None:
+        return float(bias_ms)
+    if acoustic:
+        if acoustic not in ACOUSTIC_BIAS_MS:
+            raise ValueError(f"unknown acoustic preset {acoustic!r}; choose from {sorted(ACOUSTIC_BIAS_MS)}")
+        return ACOUSTIC_BIAS_MS[acoustic]
+    if camera_mic:
+        return CAMERA_MIC_BIAS_MS
+    return DRY_MIC_BIAS_MS
 
 REQUIRED_PACKAGES = [
     "torch",
@@ -144,13 +164,14 @@ def viterbi_residual_path(cost_matrix, floor_vec, shifts_ms,
     dp = np.full((M, S_len), 1e12, dtype=np.float64)
     back = np.zeros((M, S_len), dtype=np.int32)
     prior = lam_prior * (sh / 10.0) ** 2
-    dp[0] = C[0] + prior
+    informative = (confs >= min_conf)
+    dp[0] = C[0] + (prior if informative[0] else 0.0)
     trans = lam_vel * ((sh[:, None] - sh[None, :]) / 10.0) ** 2
     idx_grid = np.arange(S_len)
     for m in range(1, M):
         scores = dp[m - 1][:, None] + trans
         bp = np.argmin(scores, axis=0)
-        dp[m] = scores[bp, idx_grid] + C[m] + prior
+        dp[m] = scores[bp, idx_grid] + C[m] + (prior if informative[m] else 0.0)
         back[m] = bp
 
     path = np.zeros(M, dtype=np.int32)
@@ -531,9 +552,7 @@ def get_device():
 def cmd_offset(args):
     device = get_device()
     model = build_syncnet(device)
-    bias_ms = args.bias_ms if args.bias_ms is not None else (
-        CAMERA_MIC_BIAS_MS if args.camera_mic else DRY_MIC_BIAS_MS
-    )
+    bias_ms = resolve_bias_ms(args.bias_ms, args.acoustic, args.camera_mic)
 
     # Extract video starting at (at + audio_start) and audio starting at audio_start.
     pad = args.window + 1.0
@@ -596,7 +615,7 @@ def cmd_offset(args):
 def cmd_refine(args):
     device = get_device()
     model = build_syncnet(device)
-    bias_ms = args.bias_ms if args.bias_ms is not None else DRY_MIC_BIAS_MS
+    bias_ms = resolve_bias_ms(args.bias_ms, args.acoustic, False)
 
     warp = json.load(open(args.warp))
     q_arr = np.asarray(warp["map"][0], dtype=np.float64)
@@ -678,9 +697,7 @@ def cmd_refine(args):
 def cmd_verify(args):
     device = get_device()
     model = build_syncnet(device)
-    bias_ms = args.bias_ms if args.bias_ms is not None else (
-        CAMERA_MIC_BIAS_MS if args.camera_mic else DRY_MIC_BIAS_MS
-    )
+    bias_ms = resolve_bias_ms(args.bias_ms, args.acoustic, args.camera_mic)
 
     info = probe_video(args.video)
     dur = args.duration or info["duration"]
@@ -703,6 +720,17 @@ def cmd_verify(args):
         if r is not None:
             windows.append({"start_s": round(s0, 2), "end_s": round(s0 + args.window, 2), **r})
         s0 += args.step
+
+    # Short 2.0 s audit catches single-word / phrase-entry errors hidden by 5 s averaging.
+    short_windows = []
+    s2 = 0.5
+    while s2 + 2.0 <= usable_dur + 0.05:
+        r = eval_offset_curve(im_np, vfps, cc_np, s2, s2 + 2.0, max_shift_ms=400, step_ms=20, bias_ms=bias_ms)
+        if r is not None:
+            short_windows.append({"start_s": round(s2, 2), "end_s": round(s2 + 2.0, 2), **r})
+        s2 += 1.0
+    hi_short = [w for w in short_windows if w["conf"] >= args.min_conf and not w["at_edge"]]
+    bad_short = [w for w in hi_short if abs(w["error_ms"]) > max(30.0, args.max_err_ms)]
 
     hi_wins = [w for w in windows if w["conf"] >= args.min_conf and not w["at_edge"]]
     hi_errs = [abs(w["error_ms"]) for w in hi_wins]
@@ -731,6 +759,7 @@ def cmd_verify(args):
             "p90_ms": None if np.isnan(p90) else round(p90, 1),
             "max_ms": None if np.isnan(worst) else round(worst, 1),
             "bad_windows": bad,
+            "short_bad_windows": bad_short,
             "freeze": freeze,
             "windows": windows,
             "passed": passed,
@@ -742,6 +771,11 @@ def cmd_verify(args):
         if hi_errs:
             print(f"      high-conf (>={args.min_conf:.1f}, n={len(hi_wins)}): "
                   f"MAE = {mae:.1f} ms, p90 = {p90:.1f} ms, max = {worst:.1f} ms")
+        if hi_short:
+            se = [abs(w["error_ms"]) for w in hi_short]
+            print(f"      short 2s  (>={args.min_conf:.1f}, n={len(hi_short)}): "
+                  f"MAE = {np.mean(se):.1f} ms, p90 = {np.percentile(se, 90):.1f} ms, "
+                  f"max = {np.max(se):.1f} ms, >30ms = {len(bad_short)}")
         if freeze is not None:
             print(f"      freeze check: {freeze['frames']} frames, frozen = {freeze['frozen']} "
                   f"(median_diff = {freeze['median_diff']:.3f}, min = {freeze['min_diff']:.3f})")
@@ -749,6 +783,10 @@ def cmd_verify(args):
             flag = "  <-- OFF" if (w["conf"] >= args.min_conf and abs(w["error_ms"]) > args.max_err_ms) else ""
             if w["conf"] >= args.min_conf or args.all_windows:
                 print(f"  {w['start_s']:5.1f}..{w['end_s']:5.1f}s : {w['error_ms']:+6.1f} ms  (conf={w['conf']:.2f}){flag}")
+        if bad_short:
+            print("  Short 2s outliers:")
+            for w in bad_short:
+                print(f"    {w['start_s']:5.1f}..{w['end_s']:5.1f}s : {w['error_ms']:+6.1f} ms  (conf={w['conf']:.2f})")
     sys.exit(0 if passed else 1)
 
 
@@ -765,7 +803,9 @@ def build_parser():
     p_off.add_argument("--window", type=float, default=1.0, help="Search +-seconds around --at (default 1.0)")
     p_off.add_argument("--capture-fps", type=float, default=None, help="Real capture rate for S&Q slow-motion clips")
     p_off.add_argument("--log-lift", action="store_true", help="Lift flat S-Log3 footage for better face detection")
-    p_off.add_argument("--camera-mic", action="store_true", help="Use reverberant camera-mic zero-point (+43 ms)")
+    p_off.add_argument("--acoustic", choices=sorted(ACOUSTIC_BIAS_MS), default=None,
+                       help="Room reverb zero-point preset: dry (+18 ms), room (+43 ms), church (+65 ms)")
+    p_off.add_argument("--camera-mic", action="store_true", help="Alias for --acoustic room (+43 ms)")
     p_off.add_argument("--bias-ms", type=float, default=None, help="Override SyncNet zero-point bias in ms")
     p_off.add_argument("--min-conf", type=float, default=0.7, help="Refuse result below this confidence")
     p_off.add_argument("--json", action="store_true")
@@ -780,6 +820,8 @@ def build_parser():
     p_ref.add_argument("--out", required=True, help="Output visually refined warp JSON")
     p_ref.add_argument("--capture-fps", type=float, default=None)
     p_ref.add_argument("--log-lift", action="store_true")
+    p_ref.add_argument("--acoustic", choices=sorted(ACOUSTIC_BIAS_MS), default=None,
+                       help="Room reverb zero-point preset: dry (+18 ms), room (+43 ms), church (+65 ms)")
     p_ref.add_argument("--bias-ms", type=float, default=None)
     p_ref.add_argument("--max-shift-ms", type=int, default=140)
     p_ref.add_argument("--node-step", type=float, default=0.25)
@@ -799,7 +841,9 @@ def build_parser():
     p_ver.add_argument("--step", type=float, default=2.5, help="Sliding window step (sec)")
     p_ver.add_argument("--max-err-ms", type=float, default=25.0, help="Pass threshold for global & p90 error (ms)")
     p_ver.add_argument("--min-conf", type=float, default=1.2, help="Confidence cutoff for window reporting")
-    p_ver.add_argument("--camera-mic", action="store_true", help="Use reverberant camera-mic zero-point (+43 ms)")
+    p_ver.add_argument("--acoustic", choices=sorted(ACOUSTIC_BIAS_MS), default=None,
+                       help="Room reverb zero-point preset: dry (+18 ms), room (+43 ms), church (+65 ms)")
+    p_ver.add_argument("--camera-mic", action="store_true", help="Alias for --acoustic room (+43 ms)")
     p_ver.add_argument("--bias-ms", type=float, default=None)
     p_ver.add_argument("--log-lift", action="store_true")
     p_ver.add_argument("--check-freezes", action="store_true", help="Also run frame-difference freeze check")

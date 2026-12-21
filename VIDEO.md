@@ -139,15 +139,15 @@ MPS, 100 Hz audio embeddings, native 25-50 fps video stride, parabolic sub-frame
 refinement) to close the visual-audio loop directly:
 
     # 1) Measure constant camera offset on a silent S&Q clip (refuses low confidence)
-    av-sync offset Video/C0485.MP4 raw-t11.wav --at 223.8 --capture-fps 50 --log-lift
+    av-sync offset Video/C0485.MP4 raw-t11.wav --at 223.8 --capture-fps 50 --log-lift --acoustic church
 
     # 2) Visually refine an audio warp map directly against target vocal audio
-    av-sync refine --warp warp-viterbi.json --clip Video/C0485.MP4 --offset 223.670 \
+    av-sync refine --warp warp-viterbi.json --clip Video/C0485.MP4 --offset 223.715 \
                    --audio raw-t22.wav --from 9.39 --to 80.6 --capture-fps 50 \
-                   --log-lift --out warp-avsync.json
+                   --log-lift --acoustic church --out warp-avsync.json
 
-    # 3) Audit a rendered video globally and window-by-window (+ freeze check)
-    av-sync verify render.mov --audio raw-t22.wav --audio-start 9.39 --check-freezes
+    # 3) Audit a rendered video globally, per 5 s & 2 s window (+ freeze check)
+    av-sync verify render.mov --audio raw-t22.wav --audio-start 9.39 --acoustic church --check-freezes
 
 Benchmarked on hardware-synced Sony ZV-E10M2 singing clips across 21 planted
 offsets (0 to +-600 ms) plus a wrong-take control:
@@ -157,11 +157,12 @@ offsets (0 to +-600 ms) plus a wrong-take control:
 - `av-sync` (SyncNet v2 + Vision): **+-0.4 ms** repeatability on front shots
   (conf 0.9-2.0), cleanly rejects wrong takes (conf 0.27) and 68-deg profiles
   (conf 0.07-0.12) rather than hallucinating an offset.
-- Calibrated zero-point (against 48 kHz GCC-PHAT-locked studio vocal mics):
-  **+18.0 ms** for close studio mics, **+43.0 ms** for reverberant camera mics
-  (from SyncNet's 20-MFCC vs 5-frame window centering + room decay).
-- On Fauré T22 + T11 (C0485), `av-sync refine` + `fusion-retime --every 1`
-  dropped rendered visual lip-sync error from global `+13.7 ms` / `18.0 ms` MAE
-  (`68.6 ms` worst window) to global **`+1.5 ms`** / **`6.6 ms` MAE**
-  (`16.4 ms` worst window across all 19 high-confidence 5 s singing windows)
-  with 0 frozen frames.
+- Calibrated zero-point (`--acoustic {dry,room,church}`): room reverberation
+  smears SyncNet's 20-MFCC energy centroid later, shifting the zero-point from
+  **+18.0 ms** (`dry`: close studio vocal mic, 48 kHz GCC-PHAT locked) to
+  **+43.0 ms** (`room`: resonant room / camera mic) to **+65.0 ms** (`church`:
+  long-RT60 hall, verified via Vision `innerLips` bilabial closure lag against
+  hardware-synced ground truth). Using `dry` (+18 ms) on a church recording
+  pushed every consonant ~45-80 ms late even while 5 s windows reported PASS.
+- `av-sync verify` audits both 5 s and 2 s sliding windows so a single-word or
+  phrase-entry error cannot hide inside a 5 s average.

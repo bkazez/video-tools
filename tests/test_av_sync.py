@@ -102,3 +102,12 @@ def test_apply_residual_to_warp_preserves_monotonicity_and_bounds():
     assert abs(q_out[-1] - 40.0) < 1e-9
     assert out["cost"] == 0.02
     assert len(q_out) == len(r_out) == 401
+
+
+def test_resolve_bias_ms_presets_and_overrides():
+    assert av.resolve_bias_ms() == av.DRY_MIC_BIAS_MS
+    assert av.resolve_bias_ms(camera_mic=True) == av.CAMERA_MIC_BIAS_MS
+    assert av.resolve_bias_ms(acoustic="dry") == 18.0
+    assert av.resolve_bias_ms(acoustic="room") == 43.0
+    assert av.resolve_bias_ms(acoustic="church") == 65.0
+    assert av.resolve_bias_ms(bias_ms=52.5, acoustic="church") == 52.5
