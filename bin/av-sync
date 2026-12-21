@@ -1,0 +1,823 @@
+#!/usr/bin/env python3
+"""Autonomous picture/audio sync measurement, visual warp refinement, and render audit.
+
+Uses Apple Vision face tracking (Neural Engine) + SyncNet v2 (PyTorch MPS) at
+100 Hz audio / native 25-50 fps video resolution to measure exact lip-to-sound
+alignment without camera scratch audio.
+
+Three modes:
+
+    # 1) Measure constant camera offset (silent S&Q or real-time clip vs studio mic)
+    av-sync offset Video/C0485.MP4 raw-t11.wav --at 223.8 --capture-fps 50 --log-lift
+
+    # 2) Visually refine an audio warp map directly against target audio (closes the AV loop)
+    av-sync refine --warp warp-viterbi.json --clip Video/C0485.MP4 --offset 223.670 \
+                   --audio raw-t22.wav --from 9.39 --to 80.6 --capture-fps 50 \
+                   --log-lift --out warp-avsync.json
+
+    # 3) Audit a rendered video globally and window-by-window (plus freeze check)
+    av-sync verify render.mov --audio raw-t22.wav --audio-start 9.39 --check-freezes
+
+Sign convention:
+  Reported error (ms) > 0 means AUDIO IS LATER THAN VIDEO (picture is early).
+  Reported error (ms) < 0 means AUDIO IS EARLIER THAN VIDEO (picture is late).
+  To fix a +20 ms error on a camera offset, DECREASE --offset by 0.020 s.
+
+Calibrated zero-point:
+  SyncNet's 20-frame MFCC window (center +107.5 ms) vs 5-frame 25 fps video
+  window (center +80..90 ms) plus singing phonation lead yields a calibrated
+  zero-point of +18.0 ms on close studio vocal mics and +43.0 ms on distant
+  reverberant camera mics (measured against hardware-synced Sony ZV-E10M2
+  recordings locked via 48 kHz GCC-PHAT to 0.2 ms).
+"""
+
+import argparse
+import hashlib
+import json
+import os
+import shutil
+import subprocess
+import sys
+import urllib.request
+
+import numpy as np
+
+CACHE_DIR = os.path.expanduser("~/.cache/video-tools/av-sync")
+VENV_DIR = os.path.join(CACHE_DIR, "venv")
+MODEL_PATH = os.path.join(CACHE_DIR, "syncnet_v2.model")
+MODEL_URL = "https://huggingface.co/lithiumice/syncnet/resolve/main/syncnet_v2.model"
+MODEL_SHA256 = "961e8696f888fce4f3f3a6c3d5b3267cf5b343100b238e79b2659bff2c605442"
+
+# Measured against hardware-synced Sony ZV-E10M2 singing + 48 kHz GCC-PHAT studio stems.
+DRY_MIC_BIAS_MS = 18.0
+CAMERA_MIC_BIAS_MS = 43.0
+
+REQUIRED_PACKAGES = [
+    "torch",
+    "numpy",
+    "scipy",
+    "opencv-python-headless",
+    "python_speech_features",
+    "pyobjc-framework-Vision",
+    "pyobjc-framework-Quartz",
+]
+
+
+# ---------------------------------------------------------------------------
+# Pure numerical helpers (importable by pytest without torch / Vision)
+# ---------------------------------------------------------------------------
+
+def parabolic_refine(values, idx):
+    """Sub-index quadratic minimum around idx in [-0.5, +0.5]."""
+    n = len(values)
+    if idx <= 0 or idx >= n - 1:
+        return 0.0
+    y0, y1, y2 = float(values[idx - 1]), float(values[idx]), float(values[idx + 1])
+    denom = y0 - 2.0 * y1 + y2
+    if abs(denom) < 1e-12:
+        return 0.0
+    d = 0.5 * (y0 - y2) / denom
+    return max(-0.5, min(0.5, d))
+
+
+def score_distance_curve(mean_dists, shifts_ms, bias_ms=DRY_MIC_BIAS_MS):
+    """Find sub-frame minimum, calibrated error (ms), and median-minus-min confidence.
+
+    shifts_ms[k] > 0 means comparing video(t) against audio(t + shift), so a
+    minimum at positive shift means audio occurs LATER than video.
+    """
+    md = np.asarray(mean_dists, dtype=np.float64)
+    sh = np.asarray(shifts_ms, dtype=np.float64)
+    if len(md) < 3 or len(md) != len(sh):
+        raise ValueError("mean_dists and shifts_ms must have matching length >= 3")
+    step = float(sh[1] - sh[0])
+    idx = int(np.argmin(md))
+    sub = parabolic_refine(md, idx)
+    raw_ms = float(sh[idx]) + sub * step
+    conf = float(np.median(md) - md[idx])
+    at_edge = (idx == 0 or idx == len(md) - 1)
+    return {
+        "raw_ms": raw_ms,
+        "error_ms": raw_ms - float(bias_ms),
+        "conf": conf,
+        "min_dist": float(md[idx]),
+        "at_edge": at_edge,
+    }
+
+
+def compute_file_seek(real_start_s, real_dur_s, container_fps, capture_fps=None):
+    """Map real-world start/duration into container seconds (handles S&Q slow-mo)."""
+    rate = float(capture_fps) if capture_fps else float(container_fps)
+    ratio = rate / float(container_fps) if container_fps else 1.0
+    return float(real_start_s) * ratio, (float(real_dur_s) * ratio if real_dur_s is not None else None), ratio
+
+
+def viterbi_residual_path(cost_matrix, floor_vec, shifts_ms,
+                          lam_vel=0.14, lam_prior=0.001, min_conf=0.90,
+                          smooth_sigma=2.5):
+    """Solve a smooth residual timing shift (ms) through a SyncNet cost surface.
+
+    cost_matrix: (M, S) mean embedding L2 distance at node m and donor shift shifts_ms[s].
+    floor_vec:   (M,) out-of-sync distance floor at each node (e.g. median at +-450..800 ms).
+    shifts_ms:   (S,) candidate donor time shifts in ms (+shift = advance donor video).
+    Returns:     (delta_ms (M,), confs (M,))
+    """
+    from scipy.ndimage import gaussian_filter1d
+
+    C_raw = np.asarray(cost_matrix, dtype=np.float64)
+    floors = np.asarray(floor_vec, dtype=np.float64)
+    sh = np.asarray(shifts_ms, dtype=np.float64)
+    M, S_len = C_raw.shape
+    C = np.zeros((M, S_len), dtype=np.float64)
+    confs = np.zeros(M, dtype=np.float64)
+
+    for m in range(M):
+        row = C_raw[m]
+        best_i = int(np.argmin(row))
+        conf = float(floors[m] - row[best_i])
+        confs[m] = conf
+        # Only trust interior minima that beat the true out-of-sync floor.
+        if conf >= min_conf and 0 < best_i < S_len - 1:
+            w = min(2.0, (conf - min_conf) / 1.0 + 0.6)
+            C[m] = w * (row - floors[m])
+
+    dp = np.full((M, S_len), 1e12, dtype=np.float64)
+    back = np.zeros((M, S_len), dtype=np.int32)
+    prior = lam_prior * (sh / 10.0) ** 2
+    dp[0] = C[0] + prior
+    trans = lam_vel * ((sh[:, None] - sh[None, :]) / 10.0) ** 2
+    idx_grid = np.arange(S_len)
+    for m in range(1, M):
+        scores = dp[m - 1][:, None] + trans
+        bp = np.argmin(scores, axis=0)
+        dp[m] = scores[bp, idx_grid] + C[m] + prior
+        back[m] = bp
+
+    path = np.zeros(M, dtype=np.int32)
+    path[-1] = int(np.argmin(dp[-1]))
+    for m in range(M - 2, -1, -1):
+        path[m] = back[m + 1, path[m + 1]]
+
+    delta = sh[path].astype(np.float64)
+    if smooth_sigma > 0 and M > 3:
+        delta = gaussian_filter1d(delta, sigma=smooth_sigma)
+    return delta, confs
+
+
+def apply_residual_to_warp(model, t_ref_grid, delta_ms, min_speed=0.5):
+    """Apply a residual donor-time correction (ms) to an arc/warp-refine JSON map."""
+    query = np.asarray(model["map"][0], dtype=np.float64).copy()
+    reference = np.asarray(model["map"][1], dtype=np.float64).copy()
+    t_grid = np.asarray(t_ref_grid, dtype=np.float64)
+    d_sec = np.asarray(delta_ms, dtype=np.float64) / 1000.0
+
+    t_lo, t_hi = float(t_grid[0]), float(t_grid[-1])
+    mask = (reference >= t_lo) & (reference <= t_hi)
+    if np.any(mask):
+        query[mask] += np.interp(reference[mask], t_grid, d_sec)
+
+    # Enforce strict monotonicity with a minimum playback rate inside the span.
+    for i in range(1, len(query)):
+        dt = reference[i] - reference[i - 1]
+        floor_step = max(0.0, dt * min_speed) if (t_lo <= reference[i] <= t_hi) else 0.0
+        if query[i] < query[i - 1] + floor_step:
+            query[i] = query[i - 1] + floor_step
+
+    out = dict(model)
+    out["map"] = [query.tolist(), reference.tolist()]
+    return out
+
+
+# ---------------------------------------------------------------------------
+# Environment bootstrap & model management
+# ---------------------------------------------------------------------------
+
+def ensure_runtime():
+    """Re-exec inside ~/.cache/video-tools/av-sync/venv if ML deps are absent."""
+    try:
+        import cv2  # noqa: F401
+        import objc  # noqa: F401
+        import python_speech_features  # noqa: F401
+        import Quartz  # noqa: F401
+        import scipy  # noqa: F401
+        import torch  # noqa: F401
+        import Vision  # noqa: F401
+        return
+    except ImportError:
+        pass
+
+    venv_py = os.path.join(VENV_DIR, "bin", "python")
+    if os.path.realpath(sys.executable) == os.path.realpath(venv_py):
+        sys.exit("av-sync: runtime dependencies missing inside managed venv")
+
+    if not os.path.exists(venv_py):
+        uv = shutil.which("uv")
+        if not uv:
+            sys.exit("av-sync: `uv` is required to bootstrap the ML environment (brew install uv)")
+        os.makedirs(CACHE_DIR, exist_ok=True)
+        print(f"av-sync: bootstrapping Python environment in {VENV_DIR} ...", file=sys.stderr)
+        subprocess.run([uv, "venv", "--python", "3.12", VENV_DIR], check=True)
+        subprocess.run([uv, "pip", "install", "--python", venv_py, *REQUIRED_PACKAGES], check=True)
+
+    os.execv(venv_py, [venv_py, os.path.realpath(__file__), *sys.argv[1:]])
+
+
+def ensure_model():
+    """Ensure syncnet_v2.model exists in cache and passes SHA-256 verification."""
+    os.makedirs(CACHE_DIR, exist_ok=True)
+    if not os.path.exists(MODEL_PATH):
+        tmp = MODEL_PATH + ".part"
+        print(f"av-sync: downloading SyncNet v2 weights (52 MB) to {MODEL_PATH} ...", file=sys.stderr)
+        urllib.request.urlretrieve(MODEL_URL, tmp)
+        os.replace(tmp, MODEL_PATH)
+    h = hashlib.sha256()
+    with open(MODEL_PATH, "rb") as fh:
+        for chunk in iter(lambda: fh.read(1 << 20), b""):
+            h.update(chunk)
+    if h.hexdigest() != MODEL_SHA256:
+        sys.exit(f"av-sync: checksum mismatch on {MODEL_PATH}: got {h.hexdigest()}")
+    return MODEL_PATH
+
+
+# ---------------------------------------------------------------------------
+# SyncNet v2 model + Apple Vision face tracking + embedding extraction
+# ---------------------------------------------------------------------------
+
+def build_syncnet(device):
+    import torch
+    import torch.nn as nn
+
+    class SyncNet(nn.Module):
+        def __init__(self, fc_dim=1024):
+            super().__init__()
+            self.netcnnaud = nn.Sequential(
+                nn.Conv2d(1, 64, kernel_size=(3, 3), stride=(1, 1), padding=(1, 1)),
+                nn.BatchNorm2d(64),
+                nn.ReLU(inplace=True),
+                nn.MaxPool2d(kernel_size=(1, 1), stride=(1, 1)),
+                nn.Conv2d(64, 192, kernel_size=(3, 3), stride=(1, 1), padding=(1, 1)),
+                nn.BatchNorm2d(192),
+                nn.ReLU(inplace=True),
+                nn.MaxPool2d(kernel_size=(3, 3), stride=(1, 2)),
+                nn.Conv2d(192, 384, kernel_size=(3, 3), padding=(1, 1)),
+                nn.BatchNorm2d(384),
+                nn.ReLU(inplace=True),
+                nn.Conv2d(384, 256, kernel_size=(3, 3), padding=(1, 1)),
+                nn.BatchNorm2d(256),
+                nn.ReLU(inplace=True),
+                nn.Conv2d(256, 256, kernel_size=(3, 3), padding=(1, 1)),
+                nn.BatchNorm2d(256),
+                nn.ReLU(inplace=True),
+                nn.MaxPool2d(kernel_size=(3, 3), stride=(2, 2)),
+                nn.Conv2d(256, 512, kernel_size=(5, 4), padding=(0, 0)),
+                nn.BatchNorm2d(512),
+                nn.ReLU(),
+            )
+            self.netfcaud = nn.Sequential(
+                nn.Linear(512, 512),
+                nn.BatchNorm1d(512),
+                nn.ReLU(),
+                nn.Linear(512, fc_dim),
+            )
+            self.netfclip = nn.Sequential(
+                nn.Linear(512, 512),
+                nn.BatchNorm1d(512),
+                nn.ReLU(),
+                nn.Linear(512, fc_dim),
+            )
+            self.netcnnlip = nn.Sequential(
+                nn.Conv3d(3, 96, kernel_size=(5, 7, 7), stride=(1, 2, 2), padding=0),
+                nn.BatchNorm3d(96),
+                nn.ReLU(inplace=True),
+                nn.MaxPool3d(kernel_size=(1, 3, 3), stride=(1, 2, 2)),
+                nn.Conv3d(96, 256, kernel_size=(1, 5, 5), stride=(1, 2, 2), padding=(0, 1, 1)),
+                nn.BatchNorm3d(256),
+                nn.ReLU(inplace=True),
+                nn.MaxPool3d(kernel_size=(1, 3, 3), stride=(1, 2, 2), padding=(0, 1, 1)),
+                nn.Conv3d(256, 256, kernel_size=(1, 3, 3), padding=(0, 1, 1)),
+                nn.BatchNorm3d(256),
+                nn.ReLU(inplace=True),
+                nn.Conv3d(256, 256, kernel_size=(1, 3, 3), padding=(0, 1, 1)),
+                nn.BatchNorm3d(256),
+                nn.ReLU(inplace=True),
+                nn.Conv3d(256, 256, kernel_size=(1, 3, 3), padding=(0, 1, 1)),
+                nn.BatchNorm3d(256),
+                nn.ReLU(inplace=True),
+                nn.MaxPool3d(kernel_size=(1, 3, 3), stride=(1, 2, 2)),
+                nn.Conv3d(256, 512, kernel_size=(1, 6, 6), padding=0),
+                nn.BatchNorm3d(512),
+                nn.ReLU(inplace=True),
+            )
+
+        def forward_aud(self, x):
+            mid = self.netcnnaud(x).view((x.size(0), -1))
+            return self.netfcaud(mid)
+
+        def forward_lip(self, x):
+            mid = self.netcnnlip(x).view((x.size(0), -1))
+            return self.netfclip(mid)
+
+    model = SyncNet(1024).to(device).eval()
+    sd = torch.load(ensure_model(), map_location="cpu", weights_only=False)
+    model.load_state_dict(sd)
+    return model
+
+
+def probe_video(path):
+    out = subprocess.check_output([
+        "ffprobe", "-v", "error", "-select_streams", "v:0",
+        "-show_entries", "stream=width,height,r_frame_rate:format=duration",
+        "-of", "json", path,
+    ]).decode()
+    d = json.loads(out)
+    st = d["streams"][0]
+    num, den = (int(x) for x in st["r_frame_rate"].split("/"))
+    return {
+        "width": int(st["width"]),
+        "height": int(st["height"]),
+        "container_fps": num / den if den else 25.0,
+        "duration": float(d["format"]["duration"]),
+    }
+
+
+def extract_face_crops(video_path, real_start_s=0.0, real_dur_s=None,
+                       capture_fps=None, log_lift=False, high_fps=False):
+    """Decode video frames and crop the primary speaker's face (224x224 BGR) via Apple Vision."""
+    import cv2
+    import objc
+    import Quartz
+    import Vision
+
+    info = probe_video(video_path)
+    c_fps = info["container_fps"]
+    ss_file, dur_file, ratio = compute_file_seek(real_start_s, real_dur_s, c_fps, capture_fps)
+
+    # Keep 50 fps native cadence when requested on 50 fps S&Q clips (20 ms step);
+    # otherwise sample at 25 real fps (40 ms step).
+    if high_fps and capture_fps and abs(capture_fps - 50.0) < 0.5 and abs(c_fps - 25.0) < 0.5:
+        analysis_fps = 50.0
+        vf_parts = []
+    else:
+        analysis_fps = 25.0
+        file_fps = 25.0 / ratio
+        vf_parts = [f"fps={file_fps:.6f}"]
+
+    W, H = 960, 540
+    vf_parts.append(f"scale={W}:{H}")
+    if log_lift:
+        vf_parts.append("eq=gamma=1.35:contrast=1.25")
+
+    cmd = ["ffmpeg", "-v", "error"]
+    if ss_file > 0:
+        cmd += ["-ss", f"{ss_file:.6f}"]
+    cmd += ["-i", video_path]
+    if dur_file is not None:
+        cmd += ["-t", f"{dur_file:.6f}"]
+    cmd += ["-vf", ",".join(vf_parts)]
+    if high_fps and analysis_fps == 50.0:
+        cmd += ["-vsync", "0"]
+    cmd += ["-f", "rawvideo", "-pix_fmt", "bgr24", "-"]
+
+    raw = subprocess.check_output(cmd)
+    n = len(raw) // (W * H * 3)
+    if n < 15:
+        raise RuntimeError(f"too few decoded video frames ({n}) from {video_path}")
+    frames = np.frombuffer(raw[:n * W * H * 3], dtype=np.uint8).reshape(n, H, W, 3)
+
+    step = max(1, int(round(analysis_fps / 5.0)))  # Vision face detect at 5 Hz
+    boxes = {}
+    for idx in range(0, n, step):
+        with objc.autorelease_pool():
+            rgb = cv2.cvtColor(frames[idx], cv2.COLOR_BGR2RGB)
+            data = rgb.tobytes()
+            prov = Quartz.CGDataProviderCreateWithData(None, data, len(data), None)
+            cs = Quartz.CGColorSpaceCreateDeviceRGB()
+            cg = Quartz.CGImageCreate(
+                W, H, 8, 24, W * 3, cs, Quartz.kCGBitmapByteOrderDefault,
+                prov, None, False, Quartz.kCGRenderingIntentDefault,
+            )
+            req = Vision.VNDetectFaceRectanglesRequest.alloc().init()
+            handler = Vision.VNImageRequestHandler.alloc().initWithCGImage_options_(cg, None)
+            ok, _ = handler.performRequests_error_([req], None)
+            res = req.results()
+            if ok and res:
+                best = max(res, key=lambda r: r.boundingBox().size.width * r.boundingBox().size.height)
+                bb = best.boundingBox()
+                cx = (bb.origin.x + bb.size.width / 2.0) * W
+                cy = (1.0 - (bb.origin.y + bb.size.height / 2.0)) * H
+                bs = max(bb.size.width * W, bb.size.height * H) * 0.5
+                boxes[idx] = (cx, cy, bs)
+
+    if len(boxes) < 3:
+        raise RuntimeError(f"Apple Vision detected faces on only {len(boxes)}/{len(range(0, n, step))} sampled frames")
+
+    ks = sorted(boxes.keys())
+    arr = np.array([boxes[k] for k in ks], dtype=np.float64)
+    xs = np.interp(np.arange(n), ks, arr[:, 0])
+    ys = np.interp(np.arange(n), ks, arr[:, 1])
+    bs = np.interp(np.arange(n), ks, arr[:, 2])
+
+    crops = np.empty((n, 224, 224, 3), dtype=np.uint8)
+    for i in range(n):
+        s = bs[i] * 1.45
+        cx, cy = xs[i], ys[i] + 0.1 * bs[i]
+        x1, y1 = int(round(cx - s)), int(round(cy - s))
+        x2, y2 = int(round(cx + s)), int(round(cy + s))
+        crop = frames[i, max(0, y1):min(H, y2), max(0, x1):min(W, x2)]
+        if x1 < 0 or y1 < 0 or x2 > W or y2 > H:
+            crop = cv2.copyMakeBorder(
+                crop, max(0, -y1), max(0, y2 - H), max(0, -x1), max(0, x2 - W),
+                cv2.BORDER_REPLICATE,
+            )
+        crops[i] = cv2.resize(crop, (224, 224), interpolation=cv2.INTER_LINEAR)
+    return crops, analysis_fps, len(boxes), len(range(0, n, step))
+
+
+def compute_video_embeddings(model, device, crops, analysis_fps=25.0):
+    import torch
+
+    stride = max(1, int(round(analysis_fps / 25.0)))
+    imtv = torch.from_numpy(np.transpose(crops, (3, 0, 1, 2)).astype(np.float32))
+    last = len(crops) - 5 * stride
+    if last <= 0:
+        raise RuntimeError("video clip too short for SyncNet 5-frame window")
+    out = []
+    with torch.no_grad():
+        for i in range(0, last, 64):
+            ib = torch.stack([imtv[:, j:j + 5 * stride:stride] for j in range(i, min(last, i + 64))]).to(device)
+            out.append(model.forward_lip(ib).cpu())
+    return torch.cat(out, 0).numpy()
+
+
+def compute_audio_embeddings_100hz(model, device, audio_path, start_s=0.0, dur_s=None):
+    import python_speech_features
+    import torch
+
+    cmd = ["ffmpeg", "-v", "error"]
+    if start_s > 0:
+        cmd += ["-ss", f"{start_s:.6f}"]
+    cmd += ["-i", audio_path]
+    if dur_s is not None:
+        cmd += ["-t", f"{dur_s:.6f}"]
+    cmd += ["-ac", "1", "-ar", "16000", "-f", "s16le", "-"]
+    raw = subprocess.check_output(cmd)
+    audio = np.frombuffer(raw, dtype=np.int16)
+    if len(audio) < 4000:
+        raise RuntimeError(f"audio too short ({len(audio) / 16000:.2f}s) from {audio_path}")
+    mfcc = np.stack([np.array(x) for x in zip(*python_speech_features.mfcc(audio, 16000))])
+    cc = torch.from_numpy(mfcc[None, None, :, :].astype(np.float32))
+    n = mfcc.shape[1] - 20
+    out = []
+    with torch.no_grad():
+        for i in range(0, n, 128):
+            cb = torch.stack([cc[:, :, :, k:k + 20] for k in range(i, min(n, i + 128))]).squeeze(1).to(device)
+            out.append(model.forward_aud(cb).cpu())
+    return torch.cat(out, 0).numpy()
+
+
+def eval_offset_curve(im_np, vid_fps, cc_100hz, t_start_s, t_end_s,
+                      max_shift_ms=1000, step_ms=20, bias_ms=DRY_MIC_BIAS_MS):
+    """Evaluate SyncNet distance curve on [t_start_s, t_end_s] at step_ms resolution."""
+    ts = np.arange(t_start_s, t_end_s, 0.04)
+    Nv, Na = len(im_np), len(cc_100hz)
+    # Keep timestamps where both video and full shift range exist.
+    pad_s = max_shift_ms / 1000.0 + 0.05
+    valid = (ts >= 0.0) & (ts * vid_fps < Nv - 1.001) & (ts + pad_s < (Na - 1) * 0.01) & (ts - pad_s >= 0.0)
+    ts = ts[valid]
+    if len(ts) < 10:
+        return None
+    vf = ts * vid_fps
+    v0 = np.floor(vf).astype(int)
+    fr = (vf - v0)[:, None]
+    V = im_np[v0] * (1.0 - fr) + im_np[v0 + 1] * fr
+
+    shifts_ms = np.arange(-max_shift_ms, max_shift_ms + 1, step_ms, dtype=np.float64)
+    md = np.empty(len(shifts_ms), dtype=np.float64)
+    for k, sh in enumerate(shifts_ms):
+        ai = np.clip(np.round((ts + sh / 1000.0) * 100.0).astype(int), 0, Na - 1)
+        md[k] = float(np.mean(np.linalg.norm(V - cc_100hz[ai], axis=1)))
+    return score_distance_curve(md, shifts_ms, bias_ms=bias_ms)
+
+
+def check_freezes(video_path):
+    raw = subprocess.check_output([
+        "ffmpeg", "-v", "error", "-i", video_path,
+        "-vf", "scale=160:90,format=gray", "-f", "rawvideo", "-",
+    ])
+    nf = len(raw) // (160 * 90)
+    if nf < 2:
+        return {"frames": nf, "frozen": 0, "median_diff": 0.0, "min_diff": 0.0}
+    fs = np.frombuffer(raw[:nf * 160 * 90], dtype=np.uint8).reshape(nf, 160 * 90).astype(np.float32)
+    diffs = np.abs(np.diff(fs, axis=0)).mean(1)
+    med = float(np.median(diffs))
+    thresh = max(0.05, med * 0.05)
+    return {
+        "frames": nf,
+        "frozen": int(np.sum(diffs < thresh)),
+        "median_diff": med,
+        "min_diff": float(diffs.min()),
+    }
+
+
+def get_device():
+    import torch
+    return torch.device("mps" if torch.backends.mps.is_available() else "cpu")
+
+
+# ---------------------------------------------------------------------------
+# Subcommands
+# ---------------------------------------------------------------------------
+
+def cmd_offset(args):
+    device = get_device()
+    model = build_syncnet(device)
+    bias_ms = args.bias_ms if args.bias_ms is not None else (
+        CAMERA_MIC_BIAS_MS if args.camera_mic else DRY_MIC_BIAS_MS
+    )
+
+    # Extract video starting at (at + audio_start) and audio starting at audio_start.
+    pad = args.window + 1.0
+    vid_start = max(0.0, args.at + args.audio_start)
+    aud_start = max(0.0, args.audio_start)
+    dur = args.duration
+
+    crops, vfps, n_faces, n_sampled = extract_face_crops(
+        args.video, real_start_s=vid_start, real_dur_s=dur + 1.0,
+        capture_fps=args.capture_fps, log_lift=args.log_lift, high_fps=bool(args.capture_fps),
+    )
+    im_np = compute_video_embeddings(model, device, crops, vfps)
+    # Pad audio earlier by `pad` so negative shifts up to -window stay inside buffer.
+    a_lead = min(aud_start, pad)
+    cc_np = compute_audio_embeddings_100hz(model, device, args.audio, start_s=aud_start - a_lead, dur_s=dur + pad + a_lead + 1.0)
+
+    # Align time axis: video frame at t corresponds to audio at (t + a_lead).
+    ts = np.arange(0.5, min(dur - 0.5, len(im_np) / vfps - 0.5), 0.04)
+    vf = ts * vfps
+    v0 = np.floor(vf).astype(int)
+    fr = (vf - v0)[:, None]
+    V = im_np[v0] * (1.0 - fr) + im_np[v0 + 1] * fr
+
+    max_ms = int(round(args.window * 1000))
+    step_ms = 20
+    shifts_ms = np.arange(-max_ms, max_ms + 1, step_ms, dtype=np.float64)
+    md = np.empty(len(shifts_ms), dtype=np.float64)
+    Na = len(cc_np)
+    for k, sh in enumerate(shifts_ms):
+        ai = np.clip(np.round((ts + a_lead + sh / 1000.0) * 100.0).astype(int), 0, Na - 1)
+        md[k] = float(np.mean(np.linalg.norm(V - cc_np[ai], axis=1)))
+
+    res = score_distance_curve(md, shifts_ms, bias_ms=bias_ms)
+    # error_ms > 0 => audio is later than video => decrease offset by error_ms/1000.
+    true_offset = args.at - res["error_ms"] / 1000.0
+    ok = (res["conf"] >= args.min_conf) and (not res["at_edge"])
+
+    out = {
+        "video": args.video,
+        "audio": args.audio,
+        "nominal_offset_s": args.at,
+        "measured_offset_s": round(true_offset, 4),
+        "error_ms": round(res["error_ms"], 1),
+        "raw_ms": round(res["raw_ms"], 1),
+        "bias_ms": bias_ms,
+        "conf": round(res["conf"], 2),
+        "faces": f"{n_faces}/{n_sampled}",
+        "ok": ok,
+    }
+    if args.json:
+        print(json.dumps(out, indent=2))
+    else:
+        status = "LOCK" if ok else "REFUSED (low confidence or edge peak)"
+        print(f"{status:10s} offset = {true_offset:.4f} s  "
+              f"(delta = {-res['error_ms']:+.1f} ms from {args.at:.4f} s, "
+              f"conf = {res['conf']:.2f}, bias = {bias_ms:.1f} ms, faces = {n_faces}/{n_sampled})")
+    sys.exit(0 if ok else 2)
+
+
+def cmd_refine(args):
+    device = get_device()
+    model = build_syncnet(device)
+    bias_ms = args.bias_ms if args.bias_ms is not None else DRY_MIC_BIAS_MS
+
+    warp = json.load(open(args.warp))
+    q_arr = np.asarray(warp["map"][0], dtype=np.float64)
+    r_arr = np.asarray(warp["map"][1], dtype=np.float64)
+
+    dur = args.to - args.from_s
+    t_grid = np.arange(0.0, dur + 0.01, args.node_step)
+    q_nom = np.interp(args.from_s + t_grid, r_arr, q_arr) + args.offset
+
+    # Extract donor video covering [min(q_nom) - 2s, max(q_nom) + 2s] at exact frame boundary.
+    info = probe_video(args.clip)
+    c_fps = info["container_fps"]
+    cap_fps = args.capture_fps or c_fps
+    clip_pad_lo = max(0.0, float(q_nom.min()) - 2.0)
+    # Snap start to exact captured frame so ffmpeg seek lands cleanly.
+    clip_start_real = round(clip_pad_lo * cap_fps) / cap_fps
+    clip_dur_real = float(q_nom.max() - clip_start_real) + 2.5
+
+    crops, vfps, n_faces, n_sampled = extract_face_crops(
+        args.clip, real_start_s=clip_start_real, real_dur_s=clip_dur_real,
+        capture_fps=args.capture_fps, log_lift=args.log_lift, high_fps=bool(args.capture_fps),
+    )
+    im_np = compute_video_embeddings(model, device, crops, vfps)
+    cc_np = compute_audio_embeddings_100hz(model, device, args.audio, start_s=args.from_s, dur_s=dur + 1.0)
+
+    q0_rel = q_nom - clip_start_real
+    shifts_ms = np.arange(-args.max_shift_ms, args.max_shift_ms + 1, 5, dtype=np.float64)
+    floor_shifts = [-800.0, -600.0, -450.0, 450.0, 600.0, 800.0]
+    M, S_len = len(t_grid), len(shifts_ms)
+    cost = np.zeros((M, S_len), dtype=np.float64)
+    floors = np.zeros(M, dtype=np.float64)
+    Nv, Na = len(im_np), len(cc_np)
+
+    for m in range(M):
+        t0, t1 = t_grid[m] - args.win / 2.0, t_grid[m] + args.win / 2.0
+        ts = np.arange(max(0.0, t0), min((Na - 1) * 0.01 - 0.15, t1), 0.04)
+        if len(ts) < 10:
+            continue
+        ai = np.clip(np.round((ts + bias_ms / 1000.0) * 100.0).astype(int), 0, Na - 1)
+        A = cc_np[ai]
+        q_base = np.interp(ts, t_grid, q0_rel)
+        for si, sh in enumerate(shifts_ms):
+            vf = np.clip((q_base + sh / 1000.0) * vfps, 0.0, Nv - 1.001)
+            v0 = np.floor(vf).astype(int)
+            fr = (vf - v0)[:, None]
+            V = im_np[v0] * (1.0 - fr) + im_np[v0 + 1] * fr
+            cost[m, si] = float(np.mean(np.linalg.norm(V - A, axis=1)))
+        fl = []
+        for fsh in floor_shifts:
+            vf = np.clip((q_base + fsh / 1000.0) * vfps, 0.0, Nv - 1.001)
+            v0 = np.floor(vf).astype(int)
+            fr = (vf - v0)[:, None]
+            V = im_np[v0] * (1.0 - fr) + im_np[v0 + 1] * fr
+            fl.append(float(np.mean(np.linalg.norm(V - A, axis=1))))
+        floors[m] = float(np.median(fl))
+
+    delta_ms, confs = viterbi_residual_path(
+        cost, floors, shifts_ms,
+        lam_vel=args.lam_vel, lam_prior=args.lam_prior,
+        min_conf=args.min_conf, smooth_sigma=args.smooth,
+    )
+    out_warp = apply_residual_to_warp(warp, args.from_s + t_grid, delta_ms, min_speed=0.5)
+    out_warp["avsync_refined"] = True
+    out_warp["avsync_bias_ms"] = bias_ms
+    out_warp["avsync_span"] = [args.from_s, args.to]
+
+    with open(args.out, "w") as fh:
+        json.dump(out_warp, fh)
+
+    hi = int(np.sum(confs >= args.min_conf))
+    q_new = np.interp(args.from_s + t_grid, out_warp["map"][1], out_warp["map"][0])
+    spds = np.diff(q_new) / args.node_step
+    print(f"refined {args.out}  span {args.from_s:.2f}..{args.to:.2f} s  "
+          f"nodes {hi}/{M} high-conf (faces {n_faces}/{n_sampled})")
+    print(f"delta   mean {np.mean(delta_ms):+.1f} ms, range [{np.min(delta_ms):+.1f}, {np.max(delta_ms):+.1f}] ms; "
+          f"speed [{np.min(spds):.3f}x, {np.max(spds):.3f}x]")
+
+
+def cmd_verify(args):
+    device = get_device()
+    model = build_syncnet(device)
+    bias_ms = args.bias_ms if args.bias_ms is not None else (
+        CAMERA_MIC_BIAS_MS if args.camera_mic else DRY_MIC_BIAS_MS
+    )
+
+    info = probe_video(args.video)
+    dur = args.duration or info["duration"]
+    crops, vfps, n_faces, n_sampled = extract_face_crops(
+        args.video, real_start_s=args.start, real_dur_s=dur,
+        log_lift=args.log_lift, high_fps=False,
+    )
+    im_np = compute_video_embeddings(model, device, crops, vfps)
+    aud_path = args.audio or args.video
+    aud_start = args.audio_start if args.audio else args.start
+    cc_np = compute_audio_embeddings_100hz(model, device, aud_path, start_s=aud_start, dur_s=dur + 1.0)
+
+    usable_dur = min(len(im_np) / vfps, len(cc_np) / 100.0) - 1.1
+    glob = eval_offset_curve(im_np, vfps, cc_np, 1.0, usable_dur, max_shift_ms=1000, step_ms=20, bias_ms=bias_ms)
+
+    windows = []
+    s0 = 1.0
+    while s0 + args.window <= usable_dur + 0.05:
+        r = eval_offset_curve(im_np, vfps, cc_np, s0, s0 + args.window, max_shift_ms=1000, step_ms=20, bias_ms=bias_ms)
+        if r is not None:
+            windows.append({"start_s": round(s0, 2), "end_s": round(s0 + args.window, 2), **r})
+        s0 += args.step
+
+    hi_wins = [w for w in windows if w["conf"] >= args.min_conf and not w["at_edge"]]
+    hi_errs = [abs(w["error_ms"]) for w in hi_wins]
+    mae = float(np.mean(hi_errs)) if hi_errs else float("nan")
+    p90 = float(np.percentile(hi_errs, 90)) if hi_errs else float("nan")
+    worst = float(np.max(hi_errs)) if hi_errs else float("nan")
+    bad = [w for w in hi_wins if abs(w["error_ms"]) > args.max_err_ms]
+
+    freeze = check_freezes(args.video) if args.check_freezes else None
+    passed = (
+        glob is not None
+        and glob["conf"] >= 0.7
+        and abs(glob["error_ms"]) <= args.max_err_ms
+        and (not hi_errs or p90 <= args.max_err_ms)
+        and (freeze is None or freeze["frozen"] == 0)
+    )
+
+    if args.json:
+        print(json.dumps({
+            "video": args.video,
+            "audio": aud_path,
+            "bias_ms": bias_ms,
+            "global": glob,
+            "high_conf_windows": len(hi_wins),
+            "mae_ms": None if np.isnan(mae) else round(mae, 1),
+            "p90_ms": None if np.isnan(p90) else round(p90, 1),
+            "max_ms": None if np.isnan(worst) else round(worst, 1),
+            "bad_windows": bad,
+            "freeze": freeze,
+            "windows": windows,
+            "passed": passed,
+        }, indent=2))
+    else:
+        tag = "PASS" if passed else "FAIL"
+        print(f"{tag}  global = {glob['error_ms']:+.1f} ms (raw {glob['raw_ms']:+.1f} ms, "
+              f"conf = {glob['conf']:.2f}, bias = {bias_ms:.1f} ms, faces = {n_faces}/{n_sampled})")
+        if hi_errs:
+            print(f"      high-conf (>={args.min_conf:.1f}, n={len(hi_wins)}): "
+                  f"MAE = {mae:.1f} ms, p90 = {p90:.1f} ms, max = {worst:.1f} ms")
+        if freeze is not None:
+            print(f"      freeze check: {freeze['frames']} frames, frozen = {freeze['frozen']} "
+                  f"(median_diff = {freeze['median_diff']:.3f}, min = {freeze['min_diff']:.3f})")
+        for w in windows:
+            flag = "  <-- OFF" if (w["conf"] >= args.min_conf and abs(w["error_ms"]) > args.max_err_ms) else ""
+            if w["conf"] >= args.min_conf or args.all_windows:
+                print(f"  {w['start_s']:5.1f}..{w['end_s']:5.1f}s : {w['error_ms']:+6.1f} ms  (conf={w['conf']:.2f}){flag}")
+    sys.exit(0 if passed else 1)
+
+
+def build_parser():
+    ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
+    sub = ap.add_subparsers(dest="cmd", required=True)
+
+    p_off = sub.add_parser("offset", help="Measure constant camera-to-audio offset")
+    p_off.add_argument("video")
+    p_off.add_argument("audio")
+    p_off.add_argument("--at", type=float, required=True, help="Approximate real seconds in video when audio starts")
+    p_off.add_argument("--audio-start", type=float, default=10.0, help="Seconds into audio to begin analysis window")
+    p_off.add_argument("--duration", type=float, default=50.0, help="Analysis span in seconds")
+    p_off.add_argument("--window", type=float, default=1.0, help="Search +-seconds around --at (default 1.0)")
+    p_off.add_argument("--capture-fps", type=float, default=None, help="Real capture rate for S&Q slow-motion clips")
+    p_off.add_argument("--log-lift", action="store_true", help="Lift flat S-Log3 footage for better face detection")
+    p_off.add_argument("--camera-mic", action="store_true", help="Use reverberant camera-mic zero-point (+43 ms)")
+    p_off.add_argument("--bias-ms", type=float, default=None, help="Override SyncNet zero-point bias in ms")
+    p_off.add_argument("--min-conf", type=float, default=0.7, help="Refuse result below this confidence")
+    p_off.add_argument("--json", action="store_true")
+
+    p_ref = sub.add_parser("refine", help="Visually refine an audio warp map using SyncNet v2")
+    p_ref.add_argument("--warp", required=True, help="Input arc/warp-refine JSON map")
+    p_ref.add_argument("--clip", required=True, help="Donor camera video file")
+    p_ref.add_argument("--offset", type=float, required=True, help="Donor camera offset (real sec at donor audio t=0)")
+    p_ref.add_argument("--audio", required=True, help="Target reference vocal audio (unprocessed spot preferred)")
+    p_ref.add_argument("--from", dest="from_s", type=float, required=True, help="Reference start time (sec)")
+    p_ref.add_argument("--to", type=float, required=True, help="Reference end time (sec)")
+    p_ref.add_argument("--out", required=True, help="Output visually refined warp JSON")
+    p_ref.add_argument("--capture-fps", type=float, default=None)
+    p_ref.add_argument("--log-lift", action="store_true")
+    p_ref.add_argument("--bias-ms", type=float, default=None)
+    p_ref.add_argument("--max-shift-ms", type=int, default=140)
+    p_ref.add_argument("--node-step", type=float, default=0.25)
+    p_ref.add_argument("--win", type=float, default=2.0)
+    p_ref.add_argument("--lam-vel", type=float, default=0.14)
+    p_ref.add_argument("--lam-prior", type=float, default=0.001)
+    p_ref.add_argument("--min-conf", type=float, default=0.90)
+    p_ref.add_argument("--smooth", type=float, default=2.5)
+
+    p_ver = sub.add_parser("verify", help="Audit a rendered video globally and window-by-window")
+    p_ver.add_argument("video")
+    p_ver.add_argument("--audio", default=None, help="Optional external audio (default: embedded audio)")
+    p_ver.add_argument("--audio-start", type=float, default=0.0, help="Start sec in external audio matching video t=0")
+    p_ver.add_argument("--start", type=float, default=0.0, help="Start sec in video")
+    p_ver.add_argument("--duration", type=float, default=None, help="Seconds of video to audit")
+    p_ver.add_argument("--window", type=float, default=5.0, help="Sliding window length (sec)")
+    p_ver.add_argument("--step", type=float, default=2.5, help="Sliding window step (sec)")
+    p_ver.add_argument("--max-err-ms", type=float, default=25.0, help="Pass threshold for global & p90 error (ms)")
+    p_ver.add_argument("--min-conf", type=float, default=1.2, help="Confidence cutoff for window reporting")
+    p_ver.add_argument("--camera-mic", action="store_true", help="Use reverberant camera-mic zero-point (+43 ms)")
+    p_ver.add_argument("--bias-ms", type=float, default=None)
+    p_ver.add_argument("--log-lift", action="store_true")
+    p_ver.add_argument("--check-freezes", action="store_true", help="Also run frame-difference freeze check")
+    p_ver.add_argument("--all-windows", action="store_true", help="Print low-confidence windows too")
+    p_ver.add_argument("--json", action="store_true")
+    return ap
+
+
+def main():
+    ensure_runtime()
+    args = build_parser().parse_args()
+    if args.cmd == "offset":
+        cmd_offset(args)
+    elif args.cmd == "refine":
+        cmd_refine(args)
+    elif args.cmd == "verify":
+        cmd_verify(args)
+
+
+if __name__ == "__main__":
+    main()

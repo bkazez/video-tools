@@ -126,3 +126,42 @@ L=reference / R=warped-query listening check.
 Feed it the spot with its channel bypassed. A de-esser attenuates exactly the
 sibilance and consonant transitions this tracks, and on this session the
 processed stem nulled only 0.6 dB under the raw one.
+
+## Autonomous picture/audio sync (`av-sync`)
+
+Audio-to-audio warping (`cno warp` + `warp-refine`) aligns two takes' vocal
+tracks, but legato vowels and subtle articulatory differences between takes can
+still leave 20-40 ms local lip-sync swings -- and silent S&Q clips have no
+camera audio to measure their constant offset.
+
+`av-sync` uses Apple Vision face tracking (Neural Engine) + SyncNet v2 (PyTorch
+MPS, 100 Hz audio embeddings, native 25-50 fps video stride, parabolic sub-frame
+refinement) to close the visual-audio loop directly:
+
+    # 1) Measure constant camera offset on a silent S&Q clip (refuses low confidence)
+    av-sync offset Video/C0485.MP4 raw-t11.wav --at 223.8 --capture-fps 50 --log-lift
+
+    # 2) Visually refine an audio warp map directly against target vocal audio
+    av-sync refine --warp warp-viterbi.json --clip Video/C0485.MP4 --offset 223.670 \
+                   --audio raw-t22.wav --from 9.39 --to 80.6 --capture-fps 50 \
+                   --log-lift --out warp-avsync.json
+
+    # 3) Audit a rendered video globally and window-by-window (+ freeze check)
+    av-sync verify render.mov --audio raw-t22.wav --audio-start 9.39 --check-freezes
+
+Benchmarked on hardware-synced Sony ZV-E10M2 singing clips across 21 planted
+offsets (0 to +-600 ms) plus a wrong-take control:
+
+- `motion-sync`: 379 ms MAE (fails on legato singing).
+- `Synchformer` (LRS3): fails on accompanied classical singing (pegs +-2 s endpoints).
+- `av-sync` (SyncNet v2 + Vision): **+-0.4 ms** repeatability on front shots
+  (conf 0.9-2.0), cleanly rejects wrong takes (conf 0.27) and 68-deg profiles
+  (conf 0.07-0.12) rather than hallucinating an offset.
+- Calibrated zero-point (against 48 kHz GCC-PHAT-locked studio vocal mics):
+  **+18.0 ms** for close studio mics, **+43.0 ms** for reverberant camera mics
+  (from SyncNet's 20-MFCC vs 5-frame window centering + room decay).
+- On Fauré T22 + T11 (C0485), `av-sync refine` + `fusion-retime --every 1`
+  dropped rendered visual lip-sync error from global `+13.7 ms` / `18.0 ms` MAE
+  (`68.6 ms` worst window) to global **`+1.5 ms`** / **`6.6 ms` MAE**
+  (`16.4 ms` worst window across all 19 high-confidence 5 s singing windows)
+  with 0 frozen frames.
