@@ -14,22 +14,30 @@ Default fades look cheap for two separate reasons:
 
 - **Picture:** `ffmpeg fade=t=out` and linear opacity fade in gamma-encoded
   Rec.709, where 50% code value is already ~19% linear light (`0.5^2.4`), so the
-  image collapses early and reads like someone yanked a dimmer. Fade in **linear
-  light** with a smooth cosine S-curve (`g = 0.5 * (1 + cos(pi * u))`, applied
-  via `L = (v/255)^2.4`, `v_out = (L * g)^(1/2.4) * 255`) — it eases out
-  imperceptibly, glides evenly through the midtones, and feathers softly into
-  black. Match duration to the music's tempo and land on a real harmonic cadence
-  (5–8 s for slow *Adagio* passages; never a rushed 2–3 s drop).
-- **Audio:** Prefer **`cno fade`** over an NLE's or `ffmpeg`'s gain curves:
+  image collapses early and reads like someone yanked a dimmer. Use
+  `~/Projects/video-tools/bin/video-fade`:
 
-      cno fade audio.wav --tail --fade 7.5 --shape loudness --out faded.wav
+      ~/Projects/video-tools/bin/video-fade IN.mov --out Renders/master.mov \
+        --fade-out-start 82.0 --fade-out-dur 11.0 --audio mastered.wav --open
 
-  `cno fade`'s `loudness` shape solves a C∞ S-curve directly in perceptual
-  loudness (sones, not dB) against the material's own measured loudness contour
-  (zero slope and curvature at both ends, half as loud at halfway) and verifies
-  the tail is inaudible against masking. Omit `--ease`/`--ease-end` so the
-  default `0.50 / 0.50` S-curve runs with no flat linear middle (or pass a pair
-  summing to `1.0`, e.g. `--ease 0.40 --ease-end 0.60`, for a longer feather). Note that
+  `video-fade` runs a linear-light Rec.709 (`gamma = 2.4`) cosine S-curve
+  (`g = 0.5 * (1 + cos(pi * u))`, 50% linear light at halfway, pure black held
+  for staggered audio tails), writes verified `bt709` color tags and `pcm_s24le`
+  audio, closes any matching QuickTime Player window, and atomically replaces
+  the target onto a fresh inode. Match fade duration to the music's tempo and
+  land on a real harmonic cadence (5–11 s for slow *Adagio* passages; never a
+  rushed 2–3 s drop).
+- **Audio (in the Continuo mastering sequence, not post-patched):** Put head and
+  tail fades on a **Continuo mastering sequence** (`cno sequence master` +
+  `cno region set --fade-in ... --fade-in-shape loudness --fade-out ... --fade-out-shape loudness`)
+  and render directly from it (`cno render --sequence Master --region ...`) so
+  the fade lives upstream in the `.arc`/`.cno` project and stays true whenever
+  the mix changes. Only use standalone `cno fade audio.wav --tail --fade S --shape loudness --out faded.wav`
+  when no Continuo project owns the audio. `cno`'s `loudness` shape solves a
+  C∞ S-curve directly in perceptual loudness (sones, not dB — zero slope and
+  curvature at both ends, half as loud at halfway) and verifies the tail is
+  inaudible against masking. Omit `--ease`/`--ease-end` so the default
+  `0.50 / 0.50` S-curve runs with no flat linear middle. Note that standalone
   `cno fade` exits `1` whenever the *input* boundary was audible (gating mode),
   even after writing `--out`; verify the written file with `cno fade faded.wav`
   (exit `0`).
