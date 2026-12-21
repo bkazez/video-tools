@@ -26,58 +26,133 @@ import argparse
 import bisect
 import json
 import os
+import re
 import sys
+import tempfile
 
 import numpy as np
 
 sys.path.append("/Library/Application Support/Blackmagic Design/DaVinci Resolve/"
                 "Developer/Scripting/Modules")
 
-COMP = """Composition {
-\tCurrentTime = 0,
-\tRenderRange = { 0, %(last)d },
-\tGlobalRange = { 0, %(last)d },
-\tCurrentID = 3,
-\tHiQ = true,
-\tVersion = "fusion-retime",
-\tTools = {
-\t\tMediaIn1 = Loader {
-\t\t\tInputs = {
-\t\t\t\tLayer = Input { Value = "0", },
-\t\t\t},
-\t\t},
-\t\tTimeStretcher1 = TimeStretcher {
-\t\t\tInputs = {
-\t\t\t\tSourceTime = Input {
-\t\t\t\t\tSourceOp = "TimeStretcher1SourceTime",
-\t\t\t\t\tSource = "Value",
-\t\t\t\t},
-\t\t\t\tInput = Input {
-\t\t\t\t\tSourceOp = "MediaIn1",
-\t\t\t\t\tSource = "Output",
-\t\t\t\t},
-\t\t\t\tInterpolateBetweenFrames = Input { Value = %(interp)d, },
-\t\t\t},
-\t\t},
-\t\tTimeStretcher1SourceTime = BezierSpline {
-\t\t\tSplineColor = { Red = 173, Green = 255, Blue = 47 },
-\t\t\tNameSet = true,
-\t\t\tKeyFrames = {
-%(keys)s
-\t\t\t}
-\t\t},
-\t\tMediaOut1 = Saver {
-\t\t\tInputs = {
-\t\t\t\tIndex = Input { Value = "0", },
-\t\t\t\tInput = Input {
-\t\t\t\t\tSourceOp = "TimeStretcher1",
-\t\t\t\t\tSource = "Output",
-\t\t\t\t}
-\t\t\t},
-\t\t}
-\t}
-}
-"""
+
+def parse_native_comp(text, timeline_fps):
+    """Read the comp's own frame rate and bounds from Resolve's exported comp.
+
+    Fusion runs a clip's comp at MEDIA_SRC_FRAME_RATE (e.g. 50 fps for an S&Q
+    clip on a 25 fps timeline), NOT at the timeline rate. Writing RenderRange
+    and keyframes at timeline_fps leaves the second half of the comp without
+    keyframes, which is why earlier comps froze halfway through the shot.
+    """
+    rr = re.search(r"RenderRange\s*=\s*\{\s*(-?\d+)\s*,\s*(-?\d+)\s*\}", text)
+    if not rr:
+        raise ValueError("native comp has no RenderRange")
+    r0, r1 = int(rr.group(1)), int(rr.group(2))
+
+    sfr = re.search(r"MEDIA_SRC_FRAME_RATE\s*=\s*([0-9.]+)", text)
+    src_fps = float(sfr.group(1)) if sfr else float(timeline_fps)
+
+    msf = re.search(r"MEDIA_START_FRAME\s*=\s*(-?\d+)", text)
+    media_start = int(msf.group(1)) if msf else 0
+
+    gr = re.search(r"GlobalRange\s*=\s*\{\s*(-?\d+)\s*,\s*(-?\d+)\s*\}", text)
+    g0, g1 = (int(gr.group(1)), int(gr.group(2))) if gr else (media_start, r1)
+
+    return {
+        "render_start": r0,
+        "render_end": r1,
+        "src_fps": src_fps,
+        "media_start": media_start,
+        "global_start": g0,
+        "global_end": g1,
+    }
+
+
+def splice_timestretcher(native_text, keys, interpolate=False):
+    """Insert TimeStretcher1 + BezierSpline between MediaIn1 and MediaOut1.
+
+    Preserves Resolve's own MediaIn1 (MediaProps, GlobalIn/Out, Clips) and
+    Prefs intact instead of synthesising a bare Loader.
+    """
+    lines = []
+    for i, (k, v) in enumerate(keys):
+        comma = "," if i < len(keys) - 1 else ""
+        lines.append(f"\t\t\t\t[{k}] = {{ {v:.4f}, Flags = {{ Linear = true }} }}{comma}")
+    key_block = "\n".join(lines)
+    interp = 1 if interpolate else 0
+
+    ts_block = (
+        "\t\tTimeStretcher1 = TimeStretcher {\n"
+        "\t\t\tInputs = {\n"
+        "\t\t\t\tSourceTime = Input {\n"
+        "\t\t\t\t\tSourceOp = \"TimeStretcher1SourceTime\",\n"
+        "\t\t\t\t\tSource = \"Value\",\n"
+        "\t\t\t\t},\n"
+        "\t\t\t\tInput = Input {\n"
+        "\t\t\t\t\tSourceOp = \"MediaIn1\",\n"
+        "\t\t\t\t\tSource = \"Output\",\n"
+        "\t\t\t\t},\n"
+        f"\t\t\t\tInterpolateBetweenFrames = Input {{ Value = {interp}, }},\n"
+        "\t\t\t},\n"
+        "\t\t},\n"
+        "\t\tTimeStretcher1SourceTime = BezierSpline {\n"
+        "\t\t\tSplineColor = { Red = 173, Green = 255, Blue = 47 },\n"
+        "\t\t\tNameSet = true,\n"
+        "\t\t\tKeyFrames = {\n"
+        f"{key_block}\n"
+        "\t\t\t}\n"
+        "\t\t},\n"
+    )
+
+    out_re = re.compile(
+        r"(MediaOut1\s*=\s*Saver\s*\{.*?SourceOp\s*=\s*\")MediaIn1(\")",
+        re.S,
+    )
+    if not out_re.search(native_text):
+        raise ValueError("native comp does not connect MediaIn1 -> MediaOut1")
+    text = out_re.sub(r"\1TimeStretcher1\2", native_text, count=1)
+
+    anchor = "\t\tMediaOut1 = Saver {"
+    if anchor not in text:
+        raise ValueError("native comp has no MediaOut1 block")
+    text = text.replace(anchor, ts_block + anchor, 1)
+
+    # Ensure CurrentID sits above the added tools.
+    cid = re.search(r"CurrentID\s*=\s*(\d+)", text)
+    if cid:
+        text = re.sub(r"CurrentID\s*=\s*\d+", f"CurrentID = {max(int(cid.group(1)), 10)}", text, count=1)
+    return text
+
+
+def build_curve(reference, query, start_ref, offset, comp_info):
+    """Evaluate SourceTime across the full native comp RenderRange."""
+    r0 = comp_info["render_start"]
+    r1 = comp_info["render_end"]
+    src_fps = comp_info["src_fps"]
+    media_start = comp_info["media_start"]
+    keys = []
+    worst = 0.0
+    for k in range(r0, r1 + 1):
+        t = start_ref + (k - r0) / src_fps
+        donor_real = at(reference, query, t) + offset
+        v = donor_real * src_fps + media_start
+        keys.append((k, v))
+        worst = max(worst, abs(v - round(v)) / src_fps)
+    return keys, worst
+
+
+def thin_keys(keys, every):
+    step = max(1, int(every))
+    thinned = [keys[i] for i in range(0, len(keys), step)]
+    if thinned[-1][0] != keys[-1][0]:
+        thinned.append(keys[-1])
+    if len(thinned) < len(keys):
+        kx = [k for k, _ in thinned]
+        kv = [v for _, v in thinned]
+        drift_frames = max(abs(v - float(np.interp(k, kx, kv))) for k, v in keys)
+    else:
+        drift_frames = 0.0
+    return thinned, drift_frames
 
 
 def connect():
@@ -116,14 +191,9 @@ def main():
                     help="let Fusion make frames between captured ones rather than "
                          "holding the nearest; needs the clip's RetimeProcess set")
     ap.add_argument("--every", type=int, default=4,
-                    help="write a keyframe every N output frames rather than all "
-                         "of them. Fusion stops evaluating a spline of this "
-                         "length somewhere under a thousand keys and holds the "
-                         "last value it reached -- a 1780-key curve froze the "
-                         "picture from frame 955 to the end while reading back "
-                         "byte for byte correct. The keys are linear, so what "
-                         "this costs is the curve's departure from a straight "
-                         "line over N frames, and that is printed")
+                    help="write a keyframe every N timeline-equivalent frames "
+                         "(scaled by src_fps/timeline_fps in the comp). Linear "
+                         "departure from the full curve is printed.")
     ap.add_argument("--out", help="also write the .comp here, for reading")
     ap.add_argument("--dry-run", action="store_true")
     args = ap.parse_args()
@@ -144,60 +214,56 @@ def main():
         sys.exit(f"fusion-retime: track {args.track} has {len(items)} clips")
     item = items[args.index - 1]
 
-    fps = float(project.GetSetting("timelineFrameRate"))
-    n = int(item.GetDuration())
-    # The clip's own first frame, in its media's frames. GetLeftOffset is in
-    # TIMELINE frames (VIDEO.md), which is the space SourceTime counts in too.
+    tl_fps = float(tl.GetSetting("timelineFrameRate") or project.GetSetting("timelineFrameRate"))
+    n_tl = int(item.GetDuration())
     left = int(item.GetLeftOffset())
-    print(f"clip   {item.GetName()}  {n} frames, left offset {left} ({left / fps:.3f}s)")
 
-    keys, worst = [], 0.0
-    for k in range(n):
-        t = args.start + k / fps
-        donor_real = at(reference, query, t) + args.offset
-        # SourceTime counts in the comp's own frames, which run at the timeline
-        # rate; frame 0 of the comp is the clip's first frame.
-        v = donor_real * fps - left
-        keys.append((k, v))
-        worst = max(worst, abs(v - round(v)) / fps)
-    print(f"curve  {n} keyframes, {keys[0][1]:.2f} to {keys[-1][1]:.2f}; "
-          f"worst rounding to a whole frame {worst * 1000:.0f} ms")
+    # Export a fresh native comp from this clip so we inherit Resolve's exact
+    # MEDIA_SRC_FRAME_RATE, MEDIA_START_FRAME, RenderRange, GlobalRange and MediaIn1.
+    existing = list(item.GetFusionCompNameList() or [])
+    item.AddFusionComp()
+    after_add = list(item.GetFusionCompNameList() or [])
+    tmp_native = tempfile.NamedTemporaryFile(suffix=".comp", delete=False)
+    tmp_native.close()
+    try:
+        ok = item.ExportFusionComp(tmp_native.name, len(after_add))
+        if not ok:
+            sys.exit("fusion-retime: ExportFusionComp failed")
+        native_text = open(tmp_native.name).read()
+    finally:
+        os.unlink(tmp_native.name)
+        added = [nm for nm in after_add if nm not in existing]
+        for nm in added:
+            item.DeleteFusionCompByName(nm)
+
+    comp_info = parse_native_comp(native_text, tl_fps)
+    src_fps = comp_info["src_fps"]
+    print(f"clip   {item.GetName()}  {n_tl} tl frames ({n_tl / tl_fps:.2f}s @ {tl_fps:g} fps), "
+          f"comp {comp_info['render_start']}..{comp_info['render_end']} @ {src_fps:g} fps, "
+          f"media_start {comp_info['media_start']}, left {left}")
+
+    keys, worst = build_curve(reference, query, args.start, args.offset, comp_info)
+    print(f"curve  {len(keys)} frames, SourceTime {keys[0][1]:.2f} to {keys[-1][1]:.2f} "
+          f"(GlobalRange {comp_info['global_start']}..{comp_info['global_end']}); "
+          f"worst rounding {worst * 1000:.0f} ms")
+    if keys[0][1] < comp_info["global_start"] or keys[-1][1] > comp_info["global_end"]:
+        print("       !! SourceTime leaves the media's GlobalRange -- clip will freeze at the edge")
     steps = [b[1] - a[1] for a, b in zip(keys, keys[1:])]
     lo, hi = min(steps), max(steps)
-    print(f"speed  {(keys[-1][1] - keys[0][1]) / (n - 1):.4f}x average, "
+    print(f"speed  {(keys[-1][1] - keys[0][1]) / max(1, len(keys) - 1):.4f}x average, "
           f"{lo:.3f}x to {hi:.3f}x frame to frame")
     if lo < 0.5 or hi > 1.6:
-        # A DTW map moves in whole steps and reads 0.5x, 1x or 2x; followed
-        # frame by frame that is a freeze and a skip, not timing. warp-refine
-        # is what turns such a map into a curve.
         print("       !! that is a stutter, not a retime -- run the map through "
               "warp-refine first")
     if args.dry_run:
         return
 
-    thinned = [keys[i] for i in range(0, len(keys), max(1, args.every))]
-    if thinned[-1][0] != keys[-1][0]:
-        thinned.append(keys[-1])
+    comp_step = max(1, int(round(args.every * src_fps / tl_fps)))
+    thinned, drift_frames = thin_keys(keys, comp_step)
     if len(thinned) < len(keys):
-        # What the thinning costs: the worst gap between the curve and the
-        # straight line the comp will draw between the keys that survive.
-        kx = [k for k, _ in thinned]
-        kv = [v for _, v in thinned]
-        drift = max(abs(v - float(np.interp(k, kx, kv))) for k, v in keys)
-        print(f"thin   {len(keys)} keys to {len(thinned)}, one every {args.every}; "
-              f"straight lines between them depart by {drift / fps * 1000:.0f} ms "
-              f"at worst")
-        if len(thinned) > 900:
-            print("       !! still near the length Fusion stops evaluating at")
-    keys = thinned
-
-    lines = []
-    for i, (k, v) in enumerate(keys):
-        flags = "Flags = { Linear = true }"
-        lines.append(f"\t\t\t\t[{k}] = {{ {v:.4f}, {flags} }}"
-                     + ("," if i < len(keys) - 1 else ""))
-    text = COMP % {"last": n - 1, "keys": "\n".join(lines),
-                   "interp": 1 if args.interpolate else 0}
+        print(f"thin   {len(keys)} keys to {len(thinned)}, one every {comp_step} comp frames; "
+              f"straight lines depart by {drift_frames / src_fps * 1000:.1f} ms at worst")
+    text = splice_timestretcher(native_text, thinned, interpolate=args.interpolate)
 
     path = args.out or os.path.join(os.path.expanduser("~/Movies"), "fusion-retime.comp")
     os.makedirs(os.path.dirname(path), exist_ok=True)

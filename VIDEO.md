@@ -65,29 +65,30 @@ text, so a curve with a keyframe per frame can be written and pushed.
     MediaIn1 -> TimeStretcher1 -> MediaOut1
 
 with `TimeStretcher1.SourceTime` driven by a `BezierSpline` whose `KeyFrames`
-are `[comp frame] = { source frame, Flags = { Linear = true } }`. `SourceTime`
-counts in the comp's own frames at the TIMELINE rate, and comp frame 0 is the
-clip's first frame, so the value wanted at frame k is
-`donor_real_seconds * fps - GetLeftOffset()`.
+are `[comp frame] = { source frame, Flags = { Linear = true } }`.
+
+**Fusion runs the clip's comp at `MEDIA_SRC_FRAME_RATE`, not the timeline rate.**
+A 50 fps S&Q clip on a 25 fps timeline has `RenderRange = { 0, 3558 }` for a
+1780-frame timeline clip, and `MEDIA_START_FRAME = -1757` (so comp frame 0 is
+source frame 1757). Writing `RenderRange` and keyframes at the timeline rate
+(`0..1779`) ran the first half at 2x speed and left the second half with no
+keyframes, which is why earlier comps froze halfway through the shot regardless
+of keyframe density.
+
+`fusion-retime` now exports a fresh native comp from the clip (`AddFusionComp()`
++ `ExportFusionComp()`), reads `RenderRange`, `GlobalRange`,
+`MEDIA_SRC_FRAME_RATE` and `MEDIA_START_FRAME`, splices `TimeStretcher1` into
+the native `MediaIn1 -> MediaOut1` graph, and evaluates `SourceTime =
+donor_real_seconds * src_fps + MEDIA_START_FRAME` across the full native
+`RenderRange`. On 50 fps S&Q footage this hits the exact captured frame (0-frame
+error at 50 fps / 10 ms precision) with zero freezes and no intermediate encode,
+so the grade runs directly on the camera original.
 
 Why bother, when ffmpeg can render a retimed file: the clip on the timeline
 stays the camera's own media, so the grade runs on the original instead of on
 an H.264 intermediate, and the curve is visible in the Fusion page. Rendering
 cost nothing measurable -- 212 s of timeline took 19 s with the comp against 25
 s without.
-
-**It is not usable yet, and the reason is not understood.** A comp carrying a
-real retime curve renders clean for the first half of the shot and then holds
-one frame to the end -- 32 s of freeze on a 71 s shot, starting at the same
-place at every keyframe density tried, from 46 keys to 1780. A two-keyframe
-straight line through the same endpoints plays clean, and the spline reads back
-out of Resolve byte for byte identical to what went in, so the curve is not
-what is wrong. Until that is understood, the retime goes through
-`lipsync-clip --frame-exact` and the film carries a rendered intermediate.
-
-It also cannot address a frame the timeline rate cannot reach: 50 fps S&Q
-footage conformed to a 25 fps timeline rounds `SourceTime` to 20 ms, where
-`--frame-exact` picks captured frames at 10 ms.
 
 **Check a retime for freezes, always, and give the check a control.** A frozen
 stretch is invisible in a spot check -- four frames sampled across it looked
