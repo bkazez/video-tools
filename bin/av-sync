@@ -612,6 +612,70 @@ def eval_offset_curve(im_np, vid_fps, cc_100hz, t_start_s, t_end_s,
     return score_distance_curve(md, shifts_ms, bias_ms=bias_ms)
 
 
+def detect_local_sync_breaks(im_np, vid_fps, cc_100hz, bias_ms=DRY_MIC_BIAS_MS,
+                             start_offset_s=0.0, win_s=1.5, step_s=0.5,
+                             max_shift_ms=400, near_tol_ms=60.0,
+                             min_conf=1.25, min_gap=0.90, max_z_score=0.35,
+                             min_lip_rel=0.70):
+    """Detect short (1.5 s) local sync breaks (e.g., missed bilabial /m/ or breath mismatch).
+
+    Rather than raw argmin on a short window (which aliases +-350 ms on periodic legato
+    singing), compares SyncNet distance near zero lag (+-near_tol_ms) against the best
+    interior shift: flags only active-singing windows where zero lag collapses to the
+    out-of-sync floor (z_score < max_z_score) while an interior shift fits sharply better.
+    """
+    Nv, Na = len(im_np), len(cc_100hz)
+    usable = min((Nv - 1) / vid_fps, (Na - 1) * 0.01 - (max_shift_ms + abs(bias_ms)) / 1000.0) - 0.1
+    if usable < win_s + 0.6:
+        return []
+    ts = np.arange(0.5, usable, 0.04)
+    if len(ts) < 20:
+        return []
+    shifts = np.arange(-max_shift_ms, max_shift_ms + 1, 20, dtype=np.float64)
+    V = interp_embeddings(im_np, ts * vid_fps)
+    D = np.empty((len(ts), len(shifts)), dtype=np.float64)
+    for k, sh in enumerate(shifts):
+        af = np.clip((ts + (sh + bias_ms) / 1000.0) * 100.0, 0.0, Na - 1.001)
+        A = interp_embeddings(cc_100hz, af)
+        D[:, k] = np.linalg.norm(V - A, axis=1)
+
+    lip_vel = np.linalg.norm(np.diff(im_np, axis=0), axis=1) if Nv > 1 else np.ones(1)
+    v_idx = np.clip(np.floor(ts * vid_fps).astype(int), 0, len(lip_vel) - 1)
+    t_lip = lip_vel[v_idx]
+    med_lip = float(np.median(t_lip)) + 1e-9
+
+    W = max(10, int(round(win_s / 0.04)))
+    st = max(1, int(round(step_s / 0.04)))
+    near_mask = np.abs(shifts) <= near_tol_ms
+    breaks = []
+    for i in range(0, len(ts) - W + 1, st):
+        if float(np.mean(t_lip[i:i + W])) < min_lip_rel * med_lip:
+            continue
+        md = D[i:i + W].mean(axis=0)
+        bi = int(np.argmin(md))
+        if bi == 0 or bi == len(shifts) - 1:
+            continue
+        fl = float(np.median(md))
+        d_min = float(md[bi])
+        conf = fl - d_min
+        d_near = float(np.min(md[near_mask]))
+        gap = d_near - d_min
+        z_score = fl - d_near
+        if conf >= min_conf and gap >= min_gap and z_score < max_z_score:
+            t0 = float(ts[i])
+            breaks.append({
+                "start_s": round(t0, 2),
+                "end_s": round(t0 + win_s, 2),
+                "video_start_s": round(start_offset_s + t0, 2),
+                "video_end_s": round(start_offset_s + t0 + win_s, 2),
+                "best_shift_ms": round(float(shifts[bi]), 1),
+                "conf": round(conf, 2),
+                "zero_gap": round(gap, 2),
+                "zero_score": round(z_score, 2),
+            })
+    return breaks
+
+
 def check_freezes(video_path):
     raw = subprocess.check_output([
         "ffmpeg", "-v", "error", "-i", video_path,
@@ -897,12 +961,17 @@ def cmd_verify(args):
     worst = float(np.max(hi_errs)) if hi_errs else float("nan")
     bad = [w for w in hi_wins if abs(w["error_ms"]) > args.max_err_ms]
 
+    sync_breaks = detect_local_sync_breaks(
+        im_np, vfps, cc_np, bias_ms=bias_ms, start_offset_s=args.start,
+    )
+
     freeze = check_freezes(args.video) if args.check_freezes else None
     passed = (
         glob is not None
         and glob["conf"] >= 0.7
         and abs(glob["error_ms"]) <= args.max_err_ms
         and (not hi_errs or p90 <= args.max_err_ms)
+        and len(sync_breaks) == 0
         and (freeze is None or freeze["frozen"] == 0)
     )
 
@@ -918,6 +987,7 @@ def cmd_verify(args):
             "max_ms": None if np.isnan(worst) else round(worst, 1),
             "bad_windows": bad,
             "short_bad_windows": bad_short,
+            "sync_breaks": sync_breaks,
             "freeze": freeze,
             "windows": windows,
             "passed": passed,
@@ -934,6 +1004,7 @@ def cmd_verify(args):
             print(f"      short 2s  (>={args.min_conf:.1f}, n={len(hi_short)}): "
                   f"MAE = {np.mean(se):.1f} ms, p90 = {np.percentile(se, 90):.1f} ms, "
                   f"max = {np.max(se):.1f} ms, >30ms = {len(bad_short)}")
+        print(f"      local breaks (1.5s zero-lag check): {len(sync_breaks)}")
         if freeze is not None:
             print(f"      freeze check: {freeze['frames']} frames, frozen = {freeze['frozen']} "
                   f"(median_diff = {freeze['median_diff']:.3f}, min = {freeze['min_diff']:.3f})")
@@ -941,6 +1012,14 @@ def cmd_verify(args):
             flag = "  <-- OFF" if (w["conf"] >= args.min_conf and abs(w["error_ms"]) > args.max_err_ms) else ""
             if w["conf"] >= args.min_conf or args.all_windows:
                 print(f"  {w['start_s']:5.1f}..{w['end_s']:5.1f}s : {w['error_ms']:+6.1f} ms  (conf={w['conf']:.2f}){flag}")
+        if sync_breaks:
+            print("  Local 1.5s sync breaks (zero lag collapsed):")
+            for b in sync_breaks:
+                vs = b["video_start_s"]
+                ve = b["video_end_s"]
+                print(f"    vid {int(vs//60)}:{vs%60:04.1f}..{int(ve//60)}:{ve%60:04.1f} "
+                      f"(+{b['start_s']:4.1f}s): best={b['best_shift_ms']:+5.0f} ms  "
+                      f"conf={b['conf']:.2f}  gap={b['zero_gap']:.2f}  z={b['zero_score']:+.2f}")
         if bad_short:
             print("  Short 2s outliers:")
             for w in bad_short:

@@ -174,3 +174,27 @@ def test_build_syncnet_cost_does_not_create_fake_boundary_valleys():
     confs_e = floors_e - np.min(cost_e, axis=1)
     # Without masking, clamping frame 0 across negative floor shifts gives confs_e[0] > 100.
     assert confs_e[0] < 3.0 and confs_e[-1] < 3.0, f"edge clamping blew up boundary conf: {confs_e[0]:.1f}, {confs_e[-1]:.1f}"
+
+
+def test_detect_local_sync_breaks_catches_missed_syllable_and_passes_clean():
+    """Zero-lag 1.5s break check must pass on clean 0 ms synced embeddings and catch a 240 ms local miss."""
+    rng = np.random.default_rng(11)
+    # Build smoothly varying unit-scale embeddings at 100 Hz (12 s = 1200 frames)
+    raw = rng.standard_normal((1200, 32))
+    from scipy.ndimage import gaussian_filter1d
+    base = gaussian_filter1d(raw, sigma=6.0, axis=0)
+    base /= np.linalg.norm(base, axis=1, keepdims=True)
+    base *= 6.0  # SyncNet-like norm (~6-8)
+
+    # Clean 0 ms control: 25 fps video matches 100 Hz audio exactly
+    im_clean = base[::4].copy()
+    cc_clean = base.copy()
+    breaks_clean = av.detect_local_sync_breaks(im_clean, 25.0, cc_clean, bias_ms=0.0)
+    assert breaks_clean == [], f"false alarm on clean 0 ms control: {breaks_clean}"
+
+    # Plant a 2.0 s local sync break at t=5.0..7.0s (video shifted by 240 ms = 6 frames)
+    im_broken = im_clean.copy()
+    im_broken[125:175] = im_clean[131:181]
+    breaks = av.detect_local_sync_breaks(im_broken, 25.0, cc_clean, bias_ms=0.0, start_offset_s=10.0)
+    assert len(breaks) >= 1, "failed to detect planted 240 ms local break"
+    assert any(14.5 <= b["video_start_s"] <= 16.5 for b in breaks), f"wrong timestamp: {breaks}"
