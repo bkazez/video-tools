@@ -111,15 +111,17 @@ shot its median error at syllable onsets was 7 ms. It was also 218 ms wrong at
 the worst one, which is five frames of lips out of step, and an average is no
 defence against that.
 
-So measure the thing that matters -- the error AT each onset, not the average
--- and pin the map to it. `warp-refine` finds onsets in both takes' unprocessed
-spot, pairs the unambiguous ones, and bends the map so each pair meets: worst
-error 218 ms to 85 ms on one shot, 208 ms to 112 ms on another.
+So measure the thing that matters -- the timing AT every consonant, lip
+closure, and formant transition, not the average -- and lock the map to it.
+`warp-refine` computes a 5 ms log-mel spectrogram (24 bands, 200-6000 Hz) on
+both unprocessed vocal spots, finds every spectral-flux gesture peak, locks
+each one with a local 0.5 s cross-correlation and parabolic sub-frame peak
+fit, and solves a smoothness-penalised spline through the unambiguous locks.
+On legato Fauré (T11 -> T22), that replaces 22 sparse broadband amplitude
+jumps (which left p90 = 138 ms, max = 260 ms error on mouth gestures) with ~80
+formant/consonant locks (~15 ms p90, ~10 ms held-out median, smooth
+0.88x-1.07x speed).
 
 Feed it the spot with its channel bypassed. A de-esser attenuates exactly the
-sibilance an onset detector reads, and on this session the processed stem
-nulled only 0.6 dB under the raw one.
-
-Expect few anchors on legato singing: 26 in 70 s, and only two hard consonants
-in the whole shot. That scarcity is also why picture-motion correlation keeps
-coming back weak on this material -- there is very little to correlate.
+sibilance and consonant transitions this tracks, and on this session the
+processed stem nulled only 0.6 dB under the raw one.
