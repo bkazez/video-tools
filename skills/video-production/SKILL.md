@@ -50,11 +50,14 @@ Default fades look cheap for two separate reasons:
   manuals, eye connection between performers, sustained expressive movement —
   over locked-off, motionless shots. A brief gesture followed by two seconds of
   stillness reads as static; cut into the motion and cut out before it stalls.
-- **Lock physical gestures to musical transients.** A strong head kick, upward
-  surge, or downward plunge must land ON a strong musical transient (climax
-  syllable, chord attack, or downbeat), never mid-sustain or during a breath.
-  Measure the exact audio onset (40 ms resolution) and the exact gesture frame,
-  then slip the clip so the gesture hits the transient.
+- **Lock physical gestures to harmonic downbeats, not raw RMS jumps.** A strong
+  head kick, upward surge, or chord strike must land ON a stressed downbeat and
+  harmonic change (e.g., dominant-to-tonic resolution + organ/accompaniment bass
+  arrival), never on an unstressed pickup syllable (anacrusis). Raw dB jumps
+  after a breath always fire on the pickup word because silence precedes it;
+  measure **chroma/harmonic flux and bass/accompaniment onset** (not just
+  broadband RMS) to find the real downbeat, let the visual wind-up sit on the
+  pickup, and land the gesture's peak snap on the harmonic downbeat.
 - **Verify auxiliary instruments are sounding before cutting to them.** Before
   showing pedals, a secondary manual, or another player, check the audio
   spectrum (e.g. 50–185 Hz for organ pedals) to confirm that instrument is
