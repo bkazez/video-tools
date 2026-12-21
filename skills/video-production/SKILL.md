@@ -22,11 +22,14 @@ Default fades look cheap for two separate reasons:
   (5–8 s for slow *Adagio* passages; never a rushed 2–3 s drop).
 - **Audio:** Prefer **`cno fade`** over an NLE's or `ffmpeg`'s gain curves:
 
-      cno fade audio.wav --tail --fade 7.5 --shape loudness --ease 0.25 --ease-end 0.35 --out faded.wav
+      cno fade audio.wav --tail --fade 7.5 --shape loudness --out faded.wav
 
-  `cno fade`'s `loudness` shape solves the curve against the material's own
-  measured loudness contour (slow start, steady perceptual fall, slow arrival at
-  silence) and verifies the tail is inaudible against masking. Note that
+  `cno fade`'s `loudness` shape solves a C∞ S-curve directly in perceptual
+  loudness (sones, not dB) against the material's own measured loudness contour
+  (zero slope and curvature at both ends, half as loud at halfway) and verifies
+  the tail is inaudible against masking. Omit `--ease`/`--ease-end` so the
+  default `0.50 / 0.50` S-curve runs with no flat linear middle (or pass a pair
+  summing to `1.0`, e.g. `--ease 0.40 --ease-end 0.60`, for a longer feather). Note that
   `cno fade` exits `1` whenever the *input* boundary was audible (gating mode),
   even after writing `--out`; verify the written file with `cno fade faded.wav`
   (exit `0`).
