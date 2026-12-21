@@ -312,6 +312,14 @@ normally fine; Apple silicon decodes H.264 in hardware.
 Ben has 50-plus projects in the disk database and one open in the GUI; create or
 load by name and save with `SaveProject()` rather than closing his.
 
+**Show edit iterations directly in Resolve, not as throwaway `.mov` renders.**
+When Resolve is already open, do not render a new 200 MB preview `.mov` on every
+tweak: apply the edit, save (`SaveProject()`), switch to the Edit page
+(`resolve.OpenPage("edit")` — Color page clicks on playback), park the playhead
+just before the change (`timeline.SetCurrentTimecode(...)`), and let Ben hit
+Spacebar. Only render a deliverable file once the cut is approved (or when
+testing a post-render fade/encode that Resolve's timeline cannot play live).
+
 ## Reference
 
 `bin/build-resolve-project spec.yaml` does all of the above from a spec, and

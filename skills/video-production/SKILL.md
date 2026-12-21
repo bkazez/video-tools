@@ -42,10 +42,14 @@ Default fades look cheap for two separate reasons:
 - **Communicate the text and drama.** A cutaway's facial expression and physical
   energy must match what is being sung or played — never drop a smiling or
   page-turning clip under grave text.
-- **Survey candidate B-roll densely; never sort by lowest motion.** Sample
-  every 2–3 s across the entire clip before choosing (12 coarse samples across
-  a 2.5-minute clip skips 13 s per jump and misses the best arcs). Never rank
-  cutaways by minimum motion — that picks frozen statues.
+- **Survey candidate B-roll densely and gate with `shot-interest`.** Run
+  `~/Projects/video-tools/bin/shot-interest CLIP --capture-fps 50 --scan --window 3.0`
+  before choosing any cutaway (never sort by lowest motion, and never judge by
+  12 coarse frames across a long clip). `shot-interest` measures gradient-
+  normalized optical displacement and net 0.8 s pose travel so grain and tiny
+  high-contrast edge jitter do not fool it. Reject any cutaway that scores
+  `STATIC` or weak `MODERATE` — pick `ACTIVE` shots (`interest >= 1.25`,
+  `v_peak >= 1.40`; aim for `v_peak >= 2.0` on dramatic moments) and verify visually.
 - **No static or dead cutaways.** Prefer active musical moments — hands shifting
   manuals, eye connection between performers, sustained expressive movement —
   over locked-off, motionless shots. A brief gesture followed by two seconds of

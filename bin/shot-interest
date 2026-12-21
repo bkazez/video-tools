@@ -1,0 +1,182 @@
+#!/usr/bin/env python3
+"""Measure macro visual interest (movement & pose travel) of a video shot or clip.
+
+    shot-interest CLIP --from 63.3 --duration 3.0
+    shot-interest Video/C0489.MP4 --capture-fps 50 --scan --window 3.0 --top 8
+
+Raw pixel diffs are fooled by high-ISO sensor grain and 1-pixel jitter on high-
+contrast edges (such as a dark suit sleeve over white piano keys). This measures
+gradient-normalized optical displacement (a Lucas-Kanade proxy: |dI/dt| / |grad I|)
+on area-downsampled 48x27 luma at 5 fps real time, combining peak speed with net
+0.8 s pose travel so a shot must move AND actually go somewhere to score ACTIVE.
+"""
+
+import argparse
+import json
+import subprocess
+import sys
+
+import numpy as np
+
+
+def probe_clip(path):
+    out = subprocess.check_output([
+        "ffprobe", "-v", "error", "-select_streams", "v:0",
+        "-show_entries", "stream=r_frame_rate,duration", "-of", "json", path
+    ])
+    st = json.loads(out)["streams"][0]
+    num, den = map(float, st["r_frame_rate"].split("/"))
+    return num / den, float(st["duration"])
+
+
+def decode_macro_frames(path, ss=None, dur=None, sample_fps=5.0, capture_mult=1.0, w=48, h=27):
+    cmd = ["ffmpeg", "-v", "error"]
+    if ss is not None:
+        cmd += ["-ss", f"{ss * capture_mult:.3f}"]
+    if dur is not None:
+        cmd += ["-t", f"{dur * capture_mult:.3f}"]
+    in_fps = sample_fps / capture_mult
+    cmd += [
+        "-i", path,
+        "-vf", f"fps={in_fps:.6f},scale={w}:{h}:flags=area,format=gray",
+        "-f", "rawvideo", "-"
+    ]
+    raw = subprocess.check_output(cmd)
+    n = len(raw) // (w * h)
+    if n < 2:
+        return np.zeros((0, h, w), dtype=np.float32)
+    return np.frombuffer(raw[: n * w * h], dtype=np.uint8).reshape(n, h, w).astype(np.float32)
+
+
+def score_frames(frames, sample_fps=5.0):
+    """Score macro visual interest on a (N, H, W) float32 luma stack."""
+    n = len(frames)
+    if n < 2:
+        return {
+            "frames": n,
+            "v_mean": 0.0,
+            "v_peak": 0.0,
+            "sustain": 0.0,
+            "net_mean": 0.0,
+            "net_peak": 0.0,
+            "interest": 0.0,
+            "verdict": "STATIC",
+        }
+    gx = np.abs(np.diff(frames, axis=2, prepend=frames[:, :, :1]))
+    gy = np.abs(np.diff(frames, axis=1, prepend=frames[:, :1, :]))
+    contrast = max(float(np.percentile(frames, 95) - np.percentile(frames, 5)), 12.0)
+    grad = np.hypot(gx, gy) + 0.08 * contrast + 2.0
+
+    dt1 = np.abs(frames[1:] - frames[:-1])
+    speed1 = dt1 / np.maximum(grad[1:], grad[:-1])
+    # Mean of top 3% macro blocks per frame (captures localized gestures like head kicks
+    # or hand sweeps even in wide shots, without letting a single noise pixel dominate).
+    k_top = max(4, int(round(0.03 * speed1.shape[1] * speed1.shape[2])))
+    flat1 = speed1.reshape(len(speed1), -1)
+    step_top = np.mean(np.partition(flat1, -k_top, axis=1)[:, -k_top:], axis=1)
+
+    lag = max(1, min(int(round(0.8 * sample_fps)), n - 1))
+    dt_net = np.abs(frames[lag:] - frames[:-lag])
+    net_disp = dt_net / np.maximum(grad[lag:], grad[:-lag])
+    flat_net = net_disp.reshape(len(net_disp), -1)
+    net_top = np.mean(np.partition(flat_net, -k_top, axis=1)[:, -k_top:], axis=1)
+
+    v_mean = float(np.mean(step_top))
+    v_peak = float(np.max(step_top))
+    sustain = float(np.percentile(step_top, 25))
+    net_mean = float(np.mean(net_top))
+    net_peak = float(np.max(net_top))
+    # Sustained interest: geometric mean of average speed and average 0.8s net travel
+    # so a single brief twitch surrounded by stillness cannot mask a dead shot.
+    interest = float(np.sqrt(v_mean * net_mean))
+
+    if interest >= 1.25 and v_peak >= 1.40:
+        verdict = "ACTIVE"
+    elif interest >= 0.75 and v_peak >= 0.90:
+        verdict = "MODERATE"
+    else:
+        verdict = "STATIC"
+
+    return {
+        "frames": int(n),
+        "v_mean": round(v_mean, 3),
+        "v_peak": round(v_peak, 3),
+        "sustain": round(sustain, 3),
+        "net_mean": round(net_mean, 3),
+        "net_peak": round(net_peak, 3),
+        "interest": round(interest, 3),
+        "verdict": verdict,
+    }
+
+
+def scan_frames(frames, sample_fps=5.0, window_s=3.0, step_s=0.5, top=8, min_gap_s=None):
+    """Find the top non-overlapping visually active windows in a frame stack."""
+    win_n = max(3, int(round(window_s * sample_fps)))
+    step_n = max(1, int(round(step_s * sample_fps)))
+    gap = window_s if min_gap_s is None else min_gap_s
+    cands = []
+    for i in range(0, len(frames) - win_n + 1, step_n):
+        sc = score_frames(frames[i : i + win_n], sample_fps=sample_fps)
+        sc["start_s"] = round(i / sample_fps, 2)
+        sc["end_s"] = round((i + win_n) / sample_fps, 2)
+        cands.append(sc)
+    cands.sort(key=lambda x: (-x["interest"], -x["v_peak"]))
+    picked = []
+    for c in cands:
+        if all(abs(c["start_s"] - p["start_s"]) >= gap for p in picked):
+            picked.append(c)
+        if len(picked) >= top:
+            break
+    return picked
+
+
+def main():
+    ap = argparse.ArgumentParser(description=__doc__,
+                                 formatter_class=argparse.RawDescriptionHelpFormatter)
+    ap.add_argument("clip", help="video file to inspect")
+    ap.add_argument("--from", dest="start", type=float, default=None, help="start time in real seconds")
+    ap.add_argument("--duration", type=float, default=None, help="duration in real seconds")
+    ap.add_argument("--capture-fps", type=float, default=None,
+                    help="capture fps for S&Q slow-motion files (e.g. 50 for 25fps file)")
+    ap.add_argument("--fps", type=float, default=5.0, help="analysis rate in real fps (default 5)")
+    ap.add_argument("--scan", action="store_true", help="scan full clip and rank top active windows")
+    ap.add_argument("--window", type=float, default=3.0, help="scan window length in real seconds")
+    ap.add_argument("--step", type=float, default=0.5, help="scan step in real seconds")
+    ap.add_argument("--top", type=int, default=8, help="number of top windows to return")
+    ap.add_argument("--json", action="store_true", help="emit JSON")
+    args = ap.parse_args()
+
+    file_fps, file_dur = probe_clip(args.clip)
+    capture_mult = (args.capture_fps / file_fps) if args.capture_fps else 1.0
+
+    if args.scan:
+        frames = decode_macro_frames(args.clip, ss=args.start, dur=args.duration,
+                                     sample_fps=args.fps, capture_mult=capture_mult)
+        offset = args.start or 0.0
+        wins = scan_frames(frames, sample_fps=args.fps, window_s=args.window,
+                           step_s=args.step, top=args.top)
+        for w in wins:
+            w["start_s"] = round(w["start_s"] + offset, 2)
+            w["end_s"] = round(w["end_s"] + offset, 2)
+        if args.json:
+            print(json.dumps(wins, indent=2))
+        else:
+            print(f"{args.clip} (real {file_dur / capture_mult:.1f}s, top {len(wins)} x {args.window:.1f}s):")
+            for w in wins:
+                print(f"  {w['start_s']:6.2f}..{w['end_s']:6.2f}s  {w['verdict']:8s}  "
+                      f"interest={w['interest']:4.2f}  v_peak={w['v_peak']:4.2f}  "
+                      f"net={w['net_peak']:4.2f}  sustain={w['sustain']:4.2f}")
+    else:
+        frames = decode_macro_frames(args.clip, ss=args.start, dur=args.duration,
+                                     sample_fps=args.fps, capture_mult=capture_mult)
+        res = score_frames(frames, sample_fps=args.fps)
+        if args.json:
+            print(json.dumps(res, indent=2))
+        else:
+            print(f"{args.clip}: {res['verdict']}  interest={res['interest']:.2f}  "
+                  f"v_peak={res['v_peak']:.2f}  net={res['net_peak']:.2f}  sustain={res['sustain']:.2f}")
+        sys.exit(0 if res["verdict"] != "STATIC" else 1)
+
+
+if __name__ == "__main__":
+    main()
