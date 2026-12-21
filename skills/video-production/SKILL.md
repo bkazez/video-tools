@@ -42,11 +42,23 @@ Default fades look cheap for two separate reasons:
 - **Communicate the text and drama.** A cutaway's facial expression and physical
   energy must match what is being sung or played — never drop a smiling or
   page-turning clip under grave text.
+- **Survey candidate B-roll densely; never sort by lowest motion.** Sample
+  every 2–3 s across the entire clip before choosing (12 coarse samples across
+  a 2.5-minute clip skips 13 s per jump and misses the best arcs). Never rank
+  cutaways by minimum motion — that picks frozen statues.
 - **No static or dead cutaways.** Prefer active musical moments — hands shifting
-  manuals, feet on organ pedals, eye connection between performers, sustained
-  expressive movement — over locked-off, motionless shots. A brief gesture
-  followed by two seconds of stillness reads as static; cut into the motion and
-  cut out before it stalls.
+  manuals, eye connection between performers, sustained expressive movement —
+  over locked-off, motionless shots. A brief gesture followed by two seconds of
+  stillness reads as static; cut into the motion and cut out before it stalls.
+- **Lock physical gestures to musical transients.** A strong head kick, upward
+  surge, or downward plunge must land ON a strong musical transient (climax
+  syllable, chord attack, or downbeat), never mid-sustain or during a breath.
+  Measure the exact audio onset (40 ms resolution) and the exact gesture frame,
+  then slip the clip so the gesture hits the transient.
+- **Verify auxiliary instruments are sounding before cutting to them.** Before
+  showing pedals, a secondary manual, or another player, check the audio
+  spectrum (e.g. 50–185 Hz for organ pedals) to confirm that instrument is
+  actually playing in those exact bars and that its visible rhythm matches.
 - **Cut clean of lip-sync breaks.** When a donor vocal angle diverges on a
   consonant closure or breath, hold through the last synced vowel and cut
   ~150–200 ms before the mismatch, never a full second early.
