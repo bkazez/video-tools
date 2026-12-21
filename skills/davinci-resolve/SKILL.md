@@ -295,27 +295,8 @@ Three checks in it, and each covers something that fails silently:
 - **ffprobe the result.** `codec_name` must start with `pcm_`. The report that
   wrote a file is not evidence about the file.
 
-## Fades: linear-light picture S-curve + `cno fade` audio, staggered past black
-
-Default fades look cheap for two separate reasons:
-
-- **Picture:** `ffmpeg fade=t=out` (and linear opacity) fades in gamma-encoded
-  Rec.709, where 50% code value is already ~19% linear light (`0.5^2.4`), so the
-  shot collapses early and looks like someone yanked a dimmer. Fade in **linear
-  light** with a smooth cosine S-curve (`g = 0.5 * (1 + cos(pi * u))`, applied
-  via `L = (v/255)^2.4`, `v_out = (L * g)^(1/2.4) * 255`) — it eases out
-  imperceptibly, glides evenly through the midtones, and feathers softly into
-  black. Match the length to the music's tempo and land on a real harmonic
-  cadence (5–8 s for slow *Adagio* passages; never a rushed 2–3 s cut).
-- **Audio:** Prefer **`cno fade`** over Resolve's or `ffmpeg`'s gain curves:
-
-      cno fade audio.wav --tail --fade 7.5 --shape loudness --ease 0.25 --ease-end 0.35 --out faded.wav
-
-  `cno fade`'s `loudness` shape solves the curve against the material's own
-  measured loudness contour (slow start, steady perceptual fall, slow arrival at
-  silence) and verifies the tail is inaudible against masking.
-- **Stagger audio ~1 s past black:** let picture finish its fade ~1 s before
-  audio reaches silence so the hall resonance decays naturally in darkness.
+(NLE-agnostic fades, `cno fade` audio tails, pacing, and general finishing rules
+live in the `video-production` skill.)
 
 ## Disk
 
