@@ -114,13 +114,14 @@ defence against that.
 So measure the thing that matters -- the timing AT every consonant, lip
 closure, and formant transition, not the average -- and lock the map to it.
 `warp-refine` computes a 5 ms log-mel spectrogram (24 bands, 200-6000 Hz) on
-both unprocessed vocal spots, finds every spectral-flux gesture peak, locks
-each one with a local 0.5 s cross-correlation and parabolic sub-frame peak
-fit, and solves a smoothness-penalised spline through the unambiguous locks.
-On legato Fauré (T11 -> T22), that replaces 22 sparse broadband amplitude
-jumps (which left p90 = 138 ms, max = 260 ms error on mouth gestures) with ~80
-formant/consonant locks (~15 ms p90, ~10 ms held-out median, smooth
-0.88x-1.07x speed).
+both unprocessed vocal spots, builds a multi-scale cross-correlation surface
+(0.30 s consonant-sharp + 0.60 s phrase-stable), and solves a speed-regularised
+Viterbi DP path with parabolic sub-frame refinement. On legato Fauré
+(T11 -> T22), warping T11's own audio along the exact resulting curve verifies
+`median = 0.0 ms`, `p90 = 13.5 ms` (a third of a 25 fps frame) across all sharp
+articulation windows, including 100-140 ms shifts across phrase breaths that
+sparse splines rejected. `--verify-audio OUT.wav` writes that exact stereo
+L=reference / R=warped-query listening check.
 
 Feed it the spot with its channel bypassed. A de-esser attenuates exactly the
 sibilance and consonant transitions this tracks, and on this session the

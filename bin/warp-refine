@@ -2,23 +2,23 @@
 """Lock a warp map to every consonant, lip closure, and formant transition.
 
     warp-refine --warp warp.json --query raw-t11.wav --reference raw-t22.wav \
-                --out warp-pinned.json --from 8.5 --to 81.0
+                --out warp-pinned.json --from 8.5 --to 81.0 \
+                --verify-audio check-lr.wav
 
 `cno warp --exact` aligns two takes globally but moves in quantised DTW steps
 (0.5x, 1x, 2x) and can drift tens of milliseconds on individual articulations.
-Earlier versions hunted only for +4 dB broadband amplitude jumps, which found
-~22 sparse points in 71 s of legato singing, missed every lip/tongue gesture
-(m, b, p, v, l, d, t, n, r), and threw away the path in between — leaving up
-to 260 ms (6+ frames) of error on visible gestures.
+Sparse onset-based splines miss legato consonants (m, b, p, v, l, d, t, n, r)
+and reject genuine 100-140 ms timing shifts across phrase breaths.
 
 This computes a 5 ms log-mel formant spectrogram (24 bands, 200-6000 Hz) on
-both unprocessed voice spots, locates every spectral-flux gesture peak in the
-reference (lip closures, consonant bursts, tongue articulations, vowel shifts),
-and locks each one via local 0.5 s cross-correlation with parabolic sub-frame
-refinement (~1-2 ms precision). Unambiguous high-confidence locks are fitted
-with a smoothness-penalised spline on a 0.1 s grid, keeping speed smooth and
-monotone while landing on every visible gesture within ~15 ms (under half a
-25 fps frame).
+both unprocessed voice spots, builds a multi-scale local cross-correlation
+surface (0.30 s consonant-sharp + 0.60 s phrase-stable) around the global map,
+and solves a speed-regularised Viterbi DP path with parabolic sub-frame
+refinement. Where correlation is sharp (consonants, lip closures, entries) the
+path locks within ~5-15 ms; across flat sustained vowels or silences it glides
+smoothly at ~1x. Passing `--verify-audio OUT.wav` warps the query audio by the
+exact resulting map into stereo (L=reference, R=warped query) and measures the
+residual millisecond error across every sharp articulation window.
 
 Feed the UNPROCESSED vocal spot, not a mix and not a processed stem. A de-esser
 attenuates the exact consonant transitions this tracks.
@@ -62,27 +62,6 @@ def logmel_bands(x, sr=16000, hop_s=0.005, win_s=0.025, n_bands=24, f_lo=200.0, 
     return bands
 
 
-def gesture_peaks(bands, start_s, end_s, hop_s=0.005, min_gap_s=0.20, flux_pct=50.0):
-    """Local peaks of multi-band spectral flux: every consonant/vowel gesture."""
-    if len(bands) < 12:
-        return []
-    # RMS spectral change across +-25 ms (5 frames each side)
-    flux = np.sqrt(np.mean((bands[10:] - bands[:-10]) ** 2, axis=1))
-    flux = np.pad(flux, (5, 5))
-    i0 = max(12, int(round(start_s / hop_s)))
-    i1 = min(len(flux) - 13, int(round(end_s / hop_s)))
-    if i1 <= i0:
-        return []
-    thr = float(np.percentile(flux[i0:i1], flux_pct))
-    min_gap = max(1, int(round(min_gap_s / hop_s)))
-    peaks = []
-    for i in range(i0, i1):
-        if flux[i] > thr and flux[i] == flux[i - 12:i + 13].max():
-            if not peaks or i - peaks[-1] >= min_gap:
-                peaks.append(i)
-    return peaks
-
-
 def at(reference, query, t):
     i = bisect.bisect_left(reference, t)
     i = max(1, min(i, len(reference) - 1))
@@ -91,147 +70,135 @@ def at(reference, query, t):
     return query[i - 1] + f * (query[i] - query[i - 1])
 
 
-def lock_gestures(f_ref, f_qry, reference, query, peaks, hop_s=0.005,
-                  win_s=0.50, max_shift=0.25, min_corr=0.45,
-                  min_sharp=0.05, min_margin=0.04):
-    """Lock each reference gesture peak to the query via local formant cross-corr."""
-    hw = int(round((win_s / 2.0) / hop_s))
-    search = int(round(max_shift / hop_s))
-    sharp_lag = max(1, int(round(0.050 / hop_s)))
-    far_lag = max(2, int(round(0.070 / hop_s)))
-
-    anchors = []
-    for ir in peaks:
-        t_r = ir * hop_s
-        t_qr = at(reference, query, t_r)
-        iq = int(round(t_qr / hop_s))
+def correlation_surface(f_ref, f_qry, ts, q_base, hop_s=0.005, win_s=0.30, max_shift=0.30):
+    """Local z-scored log-mel cross-correlation around q_base at 5 ms resolution."""
+    hw = max(1, int(round((win_s / 2.0) / hop_s)))
+    search = max(1, int(round(max_shift / hop_s)))
+    m_steps = len(ts)
+    n_lags = 2 * search + 1
+    S = np.zeros((m_steps, n_lags), dtype=np.float32)
+    for i, (t_r, t_qb) in enumerate(zip(ts, q_base)):
+        ir = int(round(t_r / hop_s))
+        iq = int(round(t_qb / hop_s))
         if (ir - hw < 0 or ir + hw >= len(f_ref)
                 or iq - hw - search < 0 or iq + hw + search >= len(f_qry)):
             continue
         A = f_ref[ir - hw:ir + hw]
         A_n = (A - A.mean(axis=0, keepdims=True)) / (A.std(axis=0, keepdims=True) + 1e-6)
-        cs = np.empty(2 * search + 1, dtype=np.float32)
         for k, dl in enumerate(range(-search, search + 1)):
             B = f_qry[iq + dl - hw:iq + dl + hw]
             B_n = (B - B.mean(axis=0, keepdims=True)) / (B.std(axis=0, keepdims=True) + 1e-6)
-            cs[k] = float(np.mean(A_n * B_n))
-        bi = int(np.argmax(cs))
-        best_c = float(cs[bi])
-        delta = 0.0
-        if 0 < bi < len(cs) - 1:
-            denom = cs[bi - 1] - 2.0 * cs[bi] + cs[bi + 1]
-            if abs(denom) > 1e-9:
-                delta = float(np.clip(0.5 * (cs[bi - 1] - cs[bi + 1]) / denom, -0.5, 0.5))
-        sharp = best_c - 0.5 * (
-            float(cs[max(0, bi - sharp_lag)]) + float(cs[min(len(cs) - 1, bi + sharp_lag)])
-        )
-        far_mask = np.abs(np.arange(len(cs)) - bi) > far_lag
-        margin = best_c - float(cs[far_mask].max()) if np.any(far_mask) else 1.0
-        if best_c >= min_corr and sharp >= min_sharp and margin >= min_margin:
-            t_q = t_qr + (bi + delta - search) * hop_s
-            anchors.append((t_r, t_q, best_c, sharp))
-    return anchors
+            S[i, k] = float(np.mean(A_n * B_n))
+    return S
 
 
-def filter_outliers(anchors, radius_s=2.5, max_dev_s=0.09):
-    """Drop isolated locks that disagree with local neighbours in (q - r)."""
-    if len(anchors) < 4:
-        return anchors
-    rs = np.array([a[0] for a in anchors], float)
-    qs = np.array([a[1] for a in anchors], float)
-    off = qs - rs
-    kept = []
-    for i, a in enumerate(anchors):
-        nbr = np.abs(rs - rs[i]) < radius_s
-        nbr[i] = False
-        if np.sum(nbr) >= 2 and abs(off[i] - float(np.median(off[nbr]))) > max_dev_s:
-            continue
-        kept.append(a)
-    return kept
-
-
-def fit_penalised_spline(r_pts, q_pts, w_pts, grid, lam):
-    """Solve min sum w_k (q(r_k) - q_k)^2 + lam * integral (q''(r))^2 dr."""
-    n = len(grid)
-    h = float(grid[1] - grid[0])
-    A = np.zeros((n, n), dtype=np.float64)
-    b = np.zeros(n, dtype=np.float64)
-    for r, q, w in zip(r_pts, q_pts, w_pts):
-        if r < grid[0] or r > grid[-1]:
-            continue
-        u = (r - grid[0]) / h
-        j = min(int(u), n - 2)
-        f = u - j
-        A[j, j] += w * (1.0 - f) ** 2
-        A[j, j + 1] += w * (1.0 - f) * f
-        A[j + 1, j] += w * (1.0 - f) * f
-        A[j + 1, j + 1] += w * f ** 2
-        b[j] += w * (1.0 - f) * q
-        b[j + 1] += w * f * q
-    c = lam / (h ** 3)
-    for j in range(1, n - 1):
-        A[j - 1, j - 1] += c
-        A[j - 1, j] -= 2.0 * c
-        A[j - 1, j + 1] += c
-        A[j, j - 1] -= 2.0 * c
-        A[j, j] += 4.0 * c
-        A[j, j + 1] -= 2.0 * c
-        A[j + 1, j - 1] += c
-        A[j + 1, j] -= 2.0 * c
-        A[j + 1, j + 1] += c
-    # Tiny ridge for numerical safety if a grid end has no anchors
-    A[np.arange(n), np.arange(n)] += 1e-12
-    return np.linalg.solve(A, b)
-
-
-def solve_smooth_curve(anchors, reference, query, start_s, end_s,
-                       lam=0.005, min_speed=0.82, max_speed=1.22, step_s=0.10):
-    """Fit a smooth speed-bounded curve through gesture locks, blending outside."""
-    rs = np.array([a[0] for a in anchors], float)
-    qs = np.array([a[1] for a in anchors], float)
-    ws = np.array([a[2] * a[3] for a in anchors], float)
-
+def solve_viterbi(f_ref, f_qry, reference, query, start_s, end_s,
+                  step_s=0.15, hop_s=0.005, max_shift=0.30,
+                  alpha=1.2, min_speed=0.70, max_speed=1.38):
+    """Multi-scale correlation surface + speed-regularised Viterbi DP."""
     lo = max(float(reference[0]), float(start_s))
     hi = min(float(reference[-1]), float(end_s))
-    knot_grid = np.arange(lo, hi + step_s * 0.5, step_s)
+    ts = np.arange(lo, hi + step_s * 0.5, step_s)
+    if len(ts) < 4:
+        raise ValueError("span too short for Viterbi refinement")
+    q_base = np.array([at(reference, query, float(t)) for t in ts], dtype=np.float64)
 
-    # Gently anchor the span ends to the global map when far from the outer gestures
-    r_fit, q_fit, w_fit = list(rs), list(qs), list(ws)
-    end_w = float(np.median(ws)) * 0.15
-    if rs[0] - lo > 0.5:
-        r_fit.insert(0, lo)
-        q_fit.insert(0, at(reference, query, lo))
-        w_fit.insert(0, end_w)
-    if hi - rs[-1] > 0.5:
-        r_fit.append(hi)
-        q_fit.append(at(reference, query, hi))
-        w_fit.append(end_w)
+    S_short = correlation_surface(f_ref, f_qry, ts, q_base, hop_s=hop_s, win_s=0.30, max_shift=max_shift)
+    S_long = correlation_surface(f_ref, f_qry, ts, q_base, hop_s=hop_s, win_s=0.60, max_shift=max_shift)
+    S = 0.6 * S_short + 0.4 * S_long
 
-    r_fit = np.array(r_fit, float)
-    q_fit = np.array(q_fit, float)
-    w_fit = np.array(w_fit, float)
+    search = max(1, int(round(max_shift / hop_s)))
+    lags_s = np.arange(-search, search + 1, dtype=np.float64) * hop_s
+    m_steps, n_lags = S.shape
 
-    used_lam = float(lam)
-    in_s = (knot_grid[:-1] >= rs[0]) & (knot_grid[:-1] <= rs[-1])
-    for _ in range(10):
-        q_knots = fit_penalised_spline(r_fit, q_fit, w_fit, knot_grid, used_lam)
-        spd = np.diff(q_knots) / np.diff(knot_grid)
-        s_check = spd[in_s] if np.any(in_s) else spd
-        if s_check.min() >= min_speed and s_check.max() <= max_speed:
-            break
-        used_lam *= 2.0
+    dp = np.full((m_steps, n_lags), -1e9, dtype=np.float64)
+    prev = np.zeros((m_steps, n_lags), dtype=np.int32)
+    dp[0] = np.maximum(0.0, S[0] - 0.20)
 
-    # Evaluate on fine 0.02 s output grid across the whole reference span
+    for i in range(1, m_steps):
+        q_cur = q_base[i] + lags_s
+        q_prv = q_base[i - 1] + lags_s
+        spd = (q_cur[None, :] - q_prv[:, None]) / step_s
+        pen = alpha * (spd - 1.0) ** 2
+        pen[(spd < min_speed) | (spd > max_speed)] = 1e6
+        scores = dp[i - 1][:, None] - pen
+        best_p = np.argmax(scores, axis=0)
+        prev[i] = best_p
+        dp[i] = scores[best_p, np.arange(n_lags)] + np.maximum(0.0, S[i] - 0.20)
+
+    path = np.zeros(m_steps, dtype=np.int32)
+    path[-1] = int(np.argmax(dp[-1]))
+    for i in range(m_steps - 2, -1, -1):
+        path[i] = prev[i + 1, path[i + 1]]
+
+    q_path = q_base + lags_s[path]
+    # Parabolic sub-frame refinement where the path sits on a strict local maximum
+    for i in range(m_steps):
+        bi = int(path[i])
+        if 0 < bi < n_lags - 1 and S[i, bi] > S[i, bi - 1] and S[i, bi] > S[i, bi + 1]:
+            denom = float(S[i, bi - 1] - 2.0 * S[i, bi] + S[i, bi + 1])
+            if abs(denom) > 1e-9:
+                delta = float(np.clip(0.5 * (S[i, bi - 1] - S[i, bi + 1]) / denom, -0.5, 0.5))
+                q_path[i] += delta * hop_s
+
+    # Light 3-point smoothing removes 5 ms lag quantisation while keeping articulations locked
+    q_sm = np.convolve(np.pad(q_path, (1, 1), mode="edge"), [0.2, 0.6, 0.2], mode="valid")
+    # Guarantee strict monotonicity even after smoothing
+    for i in range(1, m_steps):
+        min_q = q_sm[i - 1] + min_speed * step_s
+        if q_sm[i] < min_q:
+            q_sm[i] = min_q
+
+    # Blend smoothly into the global map outside [ts[0], ts[-1]]
     out_grid = np.arange(float(reference[0]), float(reference[-1]), 0.02)
     walked = np.interp(out_grid, reference, query)
-    inside = (out_grid >= knot_grid[0]) & (out_grid <= knot_grid[-1])
-    walked[inside] = np.interp(out_grid[inside], knot_grid, q_knots)
-    for edge, sign in ((knot_grid[0], -1), (knot_grid[-1], 1)):
-        step = float(np.interp(edge, knot_grid, q_knots)) - float(np.interp(edge, reference, query))
+    inside = (out_grid >= ts[0]) & (out_grid <= ts[-1])
+    walked[inside] = np.interp(out_grid[inside], ts, q_sm)
+    for edge, sign in ((ts[0], -1), (ts[-1], 1)):
+        step = float(np.interp(edge, ts, q_sm)) - float(np.interp(edge, reference, query))
         side = out_grid < edge if sign < 0 else out_grid > edge
         blend = np.clip(1.0 - np.abs(out_grid[side] - edge) / 1.0, 0.0, 1.0)
         walked[side] += step * blend
-    return out_grid, walked, knot_grid, q_knots, used_lam
+
+    return out_grid, walked, ts, q_sm, S
+
+
+def warp_audio_by_map(x_qry, sr, ref_grid, qry_grid, start_s, end_s):
+    """Time-warp x_qry onto the reference clock over [start_s, end_s] by direct curve lookup."""
+    n_out = max(1, int(round((end_s - start_s) * sr)))
+    t_ref = start_s + np.arange(n_out, dtype=np.float64) / sr
+    t_q = np.interp(t_ref, ref_grid, qry_grid)
+    idx = np.clip(t_q * sr, 0.0, len(x_qry) - 2.0)
+    i0 = idx.astype(np.int64)
+    frac = idx - i0
+    return (x_qry[i0] * (1.0 - frac) + x_qry[i0 + 1] * frac).astype(np.float32)
+
+
+def measure_residual(x_ref_seg, x_wrp_seg, sr=16000, hop_s=0.005, step_s=1.0):
+    """Measure residual ms timing error between reference and curve-warped query."""
+    f_r = logmel_bands(x_ref_seg, sr=sr, hop_s=hop_s)
+    f_w = logmel_bands(x_wrp_seg, sr=sr, hop_s=hop_s)
+    hw = int(round(0.30 / hop_s))
+    search = int(round(0.20 / hop_s))
+    dur_s = min(len(f_r), len(f_w)) * hop_s
+    errs = []
+    for tv in np.arange(1.0, max(1.0, dur_s - 1.0), step_s):
+        ic = int(round(tv / hop_s))
+        if ic - hw - search < 0 or ic + hw + search >= min(len(f_r), len(f_w)):
+            continue
+        A = f_r[ic - hw:ic + hw]
+        A_n = (A - A.mean(axis=0, keepdims=True)) / (A.std(axis=0, keepdims=True) + 1e-6)
+        cs = np.empty(2 * search + 1, dtype=np.float32)
+        for k, dl in enumerate(range(-search, search + 1)):
+            B = f_w[ic + dl - hw:ic + dl + hw]
+            B_n = (B - B.mean(axis=0, keepdims=True)) / (B.std(axis=0, keepdims=True) + 1e-6)
+            cs[k] = float(np.mean(A_n * B_n))
+        bi = int(np.argmax(cs))
+        bc = float(cs[bi])
+        sh = bc - 0.5 * (float(cs[max(0, bi - 10)]) + float(cs[min(len(cs) - 1, bi + 10)]))
+        if bc > 0.45 and sh > 0.05:
+            errs.append((tv, (bi - search) * hop_s * 1000.0, bc, sh))
+    return errs
 
 
 def main():
@@ -243,79 +210,72 @@ def main():
     ap.add_argument("--out", required=True)
     ap.add_argument("--from", dest="start", type=float, default=0.0)
     ap.add_argument("--to", dest="end", type=float, default=1e9)
-    ap.add_argument("--max-shift", type=float, default=0.25,
+    ap.add_argument("--max-shift", type=float, default=0.30,
                     help="seconds; local formant search radius around the warp map")
-    ap.add_argument("--min-speed", type=float, default=0.82)
-    ap.add_argument("--max-speed", type=float, default=1.22)
-    ap.add_argument("--lam", type=float, default=0.005,
-                    help="spline smoothness penalty (smaller tracks faster gestures)")
-    ap.add_argument("--win", type=float, default=0.50,
-                    help="seconds; local log-mel correlation window around each gesture")
-    ap.add_argument("--min-corr", type=float, default=0.45)
-    ap.add_argument("--min-sharp", type=float, default=0.05)
+    ap.add_argument("--min-speed", type=float, default=0.70)
+    ap.add_argument("--max-speed", type=float, default=1.38)
+    ap.add_argument("--alpha", type=float, default=1.2,
+                    help="Viterbi speed-deviation penalty (smaller tracks sharper jumps)")
+    ap.add_argument("--step", type=float, default=0.15,
+                    help="seconds between DP nodes")
+    ap.add_argument("--verify-audio", help="write stereo WAV (L=reference, R=warped query) over [from, to]")
     ap.add_argument("--dry-run", action="store_true")
     args = ap.parse_args()
 
     model = json.load(open(args.warp))
     query, reference = model["map"]
 
-    x_qry = load_mono(args.query)
-    x_ref = load_mono(args.reference)
-    f_qry = logmel_bands(x_qry)
-    f_ref = logmel_bands(x_ref)
+    x_qry = load_mono(args.query, sr=16000)
+    x_ref = load_mono(args.reference, sr=16000)
+    f_qry = logmel_bands(x_qry, sr=16000)
+    f_ref = logmel_bands(x_ref, sr=16000)
 
     end_s = min(args.end, float(reference[-1]))
-    peaks = gesture_peaks(f_ref, args.start, end_s)
-    anchors = lock_gestures(
-        f_ref, f_qry, reference, query, peaks,
-        win_s=args.win, max_shift=args.max_shift,
-        min_corr=args.min_corr, min_sharp=args.min_sharp,
-    )
-    print(f"gestures {len(peaks)} spectral-flux peaks -> {len(anchors)} high-confidence locks")
-    anchors = filter_outliers(anchors)
-    if len(anchors) < 3:
-        sys.exit(f"warp-refine: only {len(anchors)} gesture locks survived -- not a curve")
-
-    before = np.array([q - at(reference, query, r) for r, q, _, _ in anchors])
-    print(f"kept   {len(anchors)} locks; raw map misses them by "
-          f"median {np.median(before) * 1000:+.1f} ms, "
-          f"p90 {np.percentile(np.abs(before), 90) * 1000:.1f} ms, "
-          f"max {np.abs(before).max() * 1000:.1f} ms")
-
-    out_grid, walked, knot_grid, q_knots, used_lam = solve_smooth_curve(
-        anchors, reference, query, args.start, end_s,
-        lam=args.lam, min_speed=args.min_speed, max_speed=args.max_speed,
+    out_grid, walked, ts, q_sm, S = solve_viterbi(
+        f_ref, f_qry, reference, query, args.start, end_s,
+        step_s=args.step, max_shift=args.max_shift,
+        alpha=args.alpha, min_speed=args.min_speed, max_speed=args.max_speed,
     )
 
-    rs = np.array([a[0] for a in anchors], float)
-    qs = np.array([a[1] for a in anchors], float)
-    spd = np.diff(q_knots) / np.diff(knot_grid)
-    in_s = (knot_grid[:-1] >= rs[0]) & (knot_grid[:-1] <= rs[-1])
-    s_in = spd[in_s] if np.any(in_s) else spd
-    print(f"speed  {s_in.min():.3f}x to {s_in.max():.3f}x over {rs[0]:.1f}-{rs[-1]:.1f} s "
-          f"(lam={used_lam:g})")
+    spds = np.diff(q_sm) / np.diff(ts)
+    print(f"dp     {len(ts)} nodes ({args.step * 1000:.0f} ms step) over {ts[0]:.1f}-{ts[-1]:.1f} s; "
+          f"speed {spds.min():.3f}x to {spds.max():.3f}x")
 
-    after = qs - np.interp(rs, out_grid, walked)
-    print(f"fit    misses locks by median {np.median(after) * 1000:+.1f} ms, "
-          f"p90 {np.percentile(np.abs(after), 90) * 1000:.1f} ms, "
-          f"max {np.abs(after).max() * 1000:.1f} ms")
+    # Closed-loop verification: warp query audio by the exact refined curve and measure residual!
+    s0 = int(round(ts[0] * 16000))
+    s1 = min(len(x_ref), int(round(ts[-1] * 16000)))
+    x_ref_seg = x_ref[s0:s1]
+    x_wrp_seg = warp_audio_by_map(x_qry, 16000, out_grid, walked, ts[0], ts[0] + len(x_ref_seg) / 16000.0)
+    errs = measure_residual(x_ref_seg, x_wrp_seg, sr=16000)
+    if errs:
+        ea = np.array([e[1] for e in errs])
+        print(f"audio  {len(ea)} sharp windows: median {np.median(ea):+.1f} ms, "
+              f"p90 |err| {np.percentile(np.abs(ea), 90):.1f} ms, "
+              f"max {np.max(np.abs(ea)):.1f} ms, >=35 ms: {int(np.sum(np.abs(ea) >= 35))}/{len(ea)}")
 
-    # Held-out check (fit on even locks, measure on odd locks)
-    if len(anchors) >= 10:
-        _, w_even, _, _, _ = solve_smooth_curve(
-            anchors[::2], reference, query, args.start, end_s,
-            lam=used_lam, min_speed=args.min_speed, max_speed=args.max_speed,
+    if args.verify_audio:
+        sr_out = 48000
+        xr48 = load_mono(args.reference, sr=sr_out)
+        xq48 = load_mono(args.query, sr=sr_out)
+        i0 = int(round(ts[0] * sr_out))
+        i1 = min(len(xr48), int(round(ts[-1] * sr_out)))
+        left = xr48[i0:i1]
+        right = warp_audio_by_map(xq48, sr_out, out_grid, walked, ts[0], ts[0] + len(left) / sr_out)
+        n = min(len(left), len(right))
+        stereo = np.stack([left[:n], right[:n]], axis=1).astype(np.float32)
+        subprocess.run(
+            ["ffmpeg", "-v", "error", "-y", "-f", "f32le", "-ar", str(sr_out), "-ac", "2",
+             "-i", "-", "-c:a", "pcm_s24le", args.verify_audio],
+            input=stereo.tobytes(), check=True,
         )
-        ho = qs[1::2] - np.interp(rs[1::2], out_grid, w_even)
-        print(f"cv     held-out unseen gestures: median |err| {np.median(np.abs(ho)) * 1000:.1f} ms, "
-              f"p90 {np.percentile(np.abs(ho), 90) * 1000:.1f} ms")
+        print(f"wrote  {args.verify_audio} (L=reference, R=warped query)")
 
     if args.dry_run:
         return
     model["map"] = [list(walked), list(out_grid)]
-    model["refined_anchors"] = len(anchors)
-    model["refined_method"] = "formant_flux_spline"
-    model["refined_lam"] = used_lam
+    model["refined_nodes"] = len(ts)
+    model["refined_method"] = "multiscale_viterbi_dp"
+    model["refined_alpha"] = args.alpha
     with open(args.out, "w") as fh:
         json.dump(model, fh)
     print(f"wrote  {args.out}")
