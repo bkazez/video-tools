@@ -12,21 +12,14 @@ Resolve, another editor, or scripts.
 
 Default fades look cheap for two separate reasons:
 
-- **Picture:** `ffmpeg fade=t=out` and linear opacity fade in gamma-encoded
-  Rec.709, where 50% code value is already ~19% linear light (`0.5^2.4`), so the
-  image collapses early and reads like someone yanked a dimmer. Use
-  `~/Projects/video-tools/bin/video-fade`:
-
-      ~/Projects/video-tools/bin/video-fade IN.mov --out Renders/master.mov \
-        --fade-out-start 82.0 --fade-out-dur 11.0 --audio mastered.wav --open
-
-  `video-fade` runs a linear-light Rec.709 (`gamma = 2.4`) cosine S-curve
-  (`g = 0.5 * (1 + cos(pi * u))`, 50% linear light at halfway, pure black held
-  for staggered audio tails), writes verified `bt709` color tags and `pcm_s24le`
-  audio, closes any matching QuickTime Player window, and atomically replaces
-  the target onto a fresh inode. Match fade duration to the music's tempo and
-  land on a real harmonic cadence (5–11 s for slow *Adagio* passages; never a
-  rushed 2–3 s drop).
+- **Picture (inside the NLE, never a post-render ffmpeg re-encode):** Do video
+  fades natively inside the NLE (e.g. DaVinci Resolve's S-curve fade/dissolve
+  or a 32-bit float linear-light Fusion gain curve on the tail clip) so the
+  project delivers in one render with no separate post-processing pass. Avoid
+  linear gamma-encoded opacity drops (`ffmpeg fade=t=out`), which collapse
+  early (~19% linear light at 50% code value); use an S-curve in linear /
+  color-managed space matched to the music's tempo (5–11 s for slow *Adagio*
+  passages, landing on a harmonic cadence, never a rushed 2–3 s drop).
 - **Audio (in the Continuo mastering sequence, not post-patched):** Put head and
   tail fades on a **Continuo mastering sequence** (`cno sequence master` +
   `cno region set --fade-in ... --fade-in-shape loudness --fade-out ... --fade-out-shape loudness`)
