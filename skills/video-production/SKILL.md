@@ -87,8 +87,10 @@ Default fades look cheap for two separate reasons:
   truncates the existing inode in place; if QuickTime Player already has that
   file open, it keeps the old cached `moov` chunk table against the new bytes
   and plays H.264 video packets as PCM static. Always close any matching
-  QuickTime Player document first, write to a sibling `.tmp.mov`, atomically
-  `mv -f` onto the target path (new inode), and then `open -g`.
+  QuickTime Player document first, render/write to a temp file outside the
+  project directory (e.g. in scratch or `/tmp` on the same volume — never leave
+  hidden `.tmp` dotfiles inside `Renders/`), atomically `mv -f` onto the target
+  path (new inode), and then `open -g`.
 - **Encode once from the highest-quality master** (see `hdr-footage` for HLG/HDR
   color tags and single-encode rules; `colour-grading` for measured grading and
   `frame-noise`).
