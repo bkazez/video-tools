@@ -149,14 +149,20 @@ def measure(path, at, frames, region, cells=8):
     return out
 
 
-def verdict(pct):
+def verdict(pct, chroma_pct=0.0):
     if pct < 0.5:
-        return "clean — NR would cost more detail than it removes"
-    if pct < 1.5:
-        return "light grain — gentle temporal NR only"
-    if pct < 3.0:
-        return "visible grain — worth treating"
-    return "heavy — expect temporal plus spatial"
+        v = "clean — NR would cost more detail than it removes"
+    elif pct < 1.5:
+        v = "light grain — gentle temporal NR only"
+    elif pct < 3.0:
+        v = "visible grain — worth treating"
+    else:
+        v = "heavy — expect temporal plus spatial"
+    if chroma_pct >= 1.2:
+        v += f" | HEAVY CHROMA NOISE ({chroma_pct:.2f}% — cut blue WB boost or add chroma NR)"
+    elif chroma_pct >= 0.7:
+        v += f" | visible chroma noise ({chroma_pct:.2f}%)"
+    return v
 
 
 def main():
@@ -195,9 +201,16 @@ def main():
         print(f"{r['file'][-28:]:28} {where:>20} "
               f"{r['Y']['sd']:6.2f} ({r['Y']['pct']:4.2f}%) "
               f"{r['U']['pct']:9.2f}% {r['V']['pct']:9.2f}%")
+    if len(results) >= 2:
+        base = results[0]
+        for r in results[1:]:
+            ry = r["Y"]["sd"] / max(base["Y"]["sd"], 1e-4)
+            ru = r["U"]["sd"] / max(base["U"]["sd"], 1e-4)
+            rv = r["V"]["sd"] / max(base["V"]["sd"], 1e-4)
+            print(f"{'ratio vs ' + base['file'][-19:]:28} {'':>20} {ry:13.2f}x {ru:9.2f}x {rv:9.2f}x")
     print()
     for r in results:
-        print(f"{r['file'][-28:]:28} {verdict(r['Y']['pct'])}")
+        print(f"{r['file'][-28:]:28} {verdict(r['Y']['pct'], r['chroma_pct'])}")
     for r in results:
         if not r.get("grid"):
             continue

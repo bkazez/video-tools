@@ -1,0 +1,57 @@
+import importlib.machinery
+import importlib.util
+import subprocess
+import sys
+from pathlib import Path
+
+ROOT = Path(__file__).resolve().parents[1]
+
+
+def load_script(name):
+    path = ROOT / "bin" / name
+    loader = importlib.machinery.SourceFileLoader(name.replace("-", "_"), str(path))
+    spec = importlib.util.spec_from_loader(loader.name, loader)
+    mod = importlib.util.module_from_spec(spec)
+    loader.exec_module(mod)
+    return mod
+
+
+def test_build_grade_lut_flags_wb_multiplied_noise_gain(tmp_path):
+    cube = tmp_path / "noisy.cube"
+    res = subprocess.run(
+        [
+            sys.executable, str(ROOT / "bin" / "build-grade-lut"),
+            "--wb", "0.75,1.0,1.72",
+            "--point", "0:0", "--point", "20:15", "--point", "60:115",
+            "--point", "140:205", "--point", "255:255",
+            "--out", str(cube),
+        ],
+        capture_output=True, text=True, check=True,
+    )
+    assert "HIGH NOISE GAIN" in res.stdout
+    assert "WARNING: peak channel noise gain" in res.stdout
+
+
+def test_build_grade_lut_passes_controlled_noise_gain(tmp_path):
+    cube = tmp_path / "clean.cube"
+    res = subprocess.run(
+        [
+            sys.executable, str(ROOT / "bin" / "build-grade-lut"),
+            "--wb", "0.95,1.0,1.15",
+            "--point", "0:0", "--point", "24:18", "--point", "80:95",
+            "--point", "160:185", "--point", "255:255",
+            "--out", str(cube),
+        ],
+        capture_output=True, text=True, check=True,
+    )
+    assert "HIGH NOISE GAIN" not in res.stdout
+    assert "WARNING:" not in res.stdout
+
+
+def test_frame_noise_verdict_catches_chroma_blowup():
+    fn = load_script("frame-noise")
+    assert "HEAVY CHROMA NOISE" in fn.verdict(1.10, 1.26)
+    assert "visible chroma noise" in fn.verdict(0.95, 0.85)
+    clean = fn.verdict(0.40, 0.35)
+    assert clean.startswith("clean")
+    assert "CHROMA" not in clean.upper()

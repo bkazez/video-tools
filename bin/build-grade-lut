@@ -162,14 +162,28 @@ def main():
 
     levels = np.array([2, 4, 8, 16, 24, 32, 48, 64, 80, 96, 112, 128, 160, 192, 224, 255], float)
     neutral = np.repeat(levels[:, None] / 255.0, 3, axis=1)
-    mapped = transform(neutral, wb, curve, args.sat, shadow, highlight)[:, 1] * 255.0
+    mapped_rgb = transform(neutral, wb, curve, args.sat, shadow, highlight) * 255.0
+    mapped = mapped_rgb[:, 1]
     slope = np.gradient(mapped, levels)
+    max_ch = np.max([np.gradient(mapped_rgb[:, c], levels) for c in range(3)], axis=0)
     print(f"wrote {args.out}  ({size}^3)")
-    print("\nneutral axis, and the slope that is also the noise gain at that level:")
-    print("  in    out   slope")
-    for lv, o, s in zip(levels, mapped, slope):
-        flag = "  <- grain held down" if s < 1 else ("  <- clipped" if o > 254.5 else "")
-        print(f" {lv:4.0f}  {o:5.1f}   {s:5.2f}{flag}")
+    print("\nneutral axis, luma slope, and worst-channel noise gain (includes --wb):")
+    print("  in    out   slope  max_ch")
+    worst = 0.0
+    for lv, o, s, mc in zip(levels, mapped, slope, max_ch):
+        if o <= 254.5:
+            worst = max(worst, float(mc))
+        if o > 254.5:
+            flag = "  <- clipped"
+        elif mc > 2.0:
+            flag = "  <- HIGH NOISE GAIN (>2.0x)"
+        elif mc < 1.0:
+            flag = "  <- grain held down"
+        else:
+            flag = ""
+        print(f" {lv:4.0f}  {o:5.1f}   {s:5.2f}   {mc:5.2f}{flag}")
+    if worst > 2.0:
+        print(f"\nWARNING: peak channel noise gain is {worst:.2f}x (>2.0x) — expect visible grain/chroma blotching unless footage is denoised first.")
 
     for spec in args.probe:
         colour, _, label = spec.partition(":")

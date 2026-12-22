@@ -158,10 +158,7 @@ number never covers a picture.
 
 ## The trap: lifting shadows lifts the noise with them
 
-**The local slope of the curve at a level is the noise gain at that level.** A
-curve that maps 10/255 to 22/255 has a slope above 2 there and doubles the grain
-in everything that dark — which in an interior is most of the frame. It will
-measure like a good grade and look like a bad one.
+**The local slope of the curve at a level is the noise gain at that level — multiplied by `--wb` and any upstream Fusion gain.** A curve whose green slope is `2.0` behind a `1.7×` blue white-balance boost amplifies blue chroma noise by `3.4×`, and stacking a Fusion background `Gain` on top of a shadow/midtone curve lift multiplies noise geometrically. On un-denoised high-ISO footage, keep worst-channel noise gain (`wb × slope × upstream_gain`) at or below `~2.0×` in the shadow/mid band, and inspect **chroma U/V** and the static background cells of `frame-noise` — never the luma median alone. A curve that maps 10/255 to 22/255 has a slope above 2 there and doubles the grain in everything that dark — which in an interior is most of the frame. It will measure like a good grade and look like a bad one.
 
 Check it directly: take a flat dark patch, and compare the standard deviation of
 its sample-to-sample differences before and after. On one dark-church session,
