@@ -243,11 +243,14 @@ Chroma can run above luma at the same measured level because chroma NR is nearly
 free to the eye — but it is not free, and if chroma already measures under 0.5%
 there is nothing there to remove.
 
-**In Resolve** (Studio only) NR lives on the Color page's Motion Effects panel and
-is **not in the scripting API** — confirmed against 21.0.4's own README, where the
-only `noiseReduction` parameter in the whole API belongs to the Super Scale
-upscaler. So it is set on one clip by hand, and it reaches every other clip only
-as part of a grade — see the propagation section below.
+**In Resolve** (Studio only), Color-page Motion Effects NR is not exposed in the
+Color scripting API, **but the same GPU Temporal/Spatial NR IS scriptable in
+Fusion** via `comp.AddTool("ofx.com.blackmagicdesign.resolvefx.NoiseReduction")`
+— which also puts NR *before* the Color-page grade automatically. Key inputs:
+`neighbourhoodWidth="NeighbourhoodWidth2"`, `moEstType="MoEstModeTVL1"` (Better),
+`motionRange="MotionRangeSmall"`, `temporalThreshIsSplit=1.0`,
+`temporalLumaThresh`, `temporalChromaThresh`, `temporalBlend=0.0`,
+`spatialLumaThresh=0.0`, `spatialChromaThresh=0.0`.
 
 ## Matching shots from different cameras
 
