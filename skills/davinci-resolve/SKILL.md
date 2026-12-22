@@ -150,6 +150,20 @@ an inherited field that read `25` comes back `''`. Compare the EFFECTIVE value �
 the timeline's setting or the project's — or you will refuse a timeline nothing
 is wrong with. It adds no media pool items but the timeline itself.
 
+## `useCustomSettings = "1"` silently resets colour management
+
+Setting `useCustomSettings = "1"` on a duplicated timeline (e.g., to switch it
+to `1080×1920` vertical) resets that timeline's colour management to defaults
+(`colorScienceMode=davinciYRGB`, `rcmPresetMode=SDR`, `isAutoColorManage=1`,
+`timelineWorkingLuminanceMode=HDR 1000`, `inputDRT/outputDRT=None`,
+`colorSpaceOutput=Rec.709 (Scene)`), visibly washing out skin tones even when
+every clip grade and Color Group is intact. Always copy the full colour
+management block (`colorScienceMode`, `isAutoColorManage`, `rcmPresetMode`,
+`timelineWorkingLuminanceMode`, `colorSpaceTimeline`, `colorSpaceOutput`,
+`inputDRT`, `outputDRT`, `useInverseDRT`, `disableFusionToneMapping`,
+`useColorSpaceAwareGradingTools`) from the source timeline **and** verify
+rendered face RGB against the horizontal master.
+
 ## A geometry property is read in the CURRENT timeline's space
 
 `TimelineItem.GetProperty("Pan")` and `"Tilt"` are reported in the pixels of
