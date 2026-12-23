@@ -124,6 +124,13 @@ class Value:
         self.suffix = sep + rest
         self.node = node
 
+    @property
+    def nearest(self):
+        """The whole frame Resolve's API reports: `2440|<0.99999>` is its 2441."""
+        if len(self.suffix) != 17:
+            return self.frames
+        return round(self.frames + struct.unpack("<d", bytes.fromhex(self.suffix[1:]))[0])
+
     def __repr__(self):
         return f"{self.frames}{self.suffix}"
 

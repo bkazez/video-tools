@@ -131,9 +131,9 @@ def drt_origin(timeline, doc):
             f"where clips are (offsets {sorted(offsets)}); refusing to edit it")
     # The second reading. An empty <In/> is read as frame 0 and a clone's source
     # in-point is arithmetic on it, so this is where that reading is checked.
-    wrong = [(api.GetName(), api.GetLeftOffset(), item.src_in.frames)
+    wrong = [(api.GetName(), api.GetLeftOffset(), item.src_in.nearest)
              for (_, api), item in pairs
-             if item.src_in is not None and api.GetLeftOffset() != item.src_in.frames]
+             if item.src_in is not None and api.GetLeftOffset() != item.src_in.nearest]
     if wrong:
         die(f"{timeline.GetName()!r}: the export and the timeline disagree about "
             f"source in-points, first {wrong[0]}; refusing to edit it")

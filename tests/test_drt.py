@@ -161,6 +161,11 @@ def main():
           doc.tracks[0].items[0].src_in.frames, 0)
     check("a sub-frame duration keeps its remainder",
           str(doc.tracks[2].items[0].duration), "400|000000000080d53f")
+    just_under = struct.pack("<d", 0.9999847412).hex()
+    check("a remainder a hair under one is the next frame, as Resolve reports it",
+          D.Value(f"2440|{just_under}", None).nearest, 2441)
+    check("CONTROL: a remainder near zero stays on its frame",
+          [D.Value(f"351|{struct.pack('<d', 2e-14).hex()}", None).nearest, D.Value("23", None).nearest], [351, 23])
     check("a still is recognised by its extension",
           [i.is_still for i in doc.tracks[1].items], [True])
     check("end frame", doc.end_frame, 400)
