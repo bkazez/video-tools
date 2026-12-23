@@ -225,7 +225,8 @@ def main():
     doc = D.Timeline(source)
     doc.ripple(150, -25, straddle="split", extend=("mix.wav", "grid.png"))
     now = positions(D.Timeline(doc.write(os.path.join(work, "back.drt"))))
-    check("the tail comes back by 25", now["video1"][2], ("shot-b.mov", 125, 150, 550))
+    check("the tail meets the cut, 25 frames further into its source",
+          now["video1"][1:3], [("shot-b.mov", 100, 50, 500), ("shot-b.mov", 150, 125, 575)])
     check("shot-c comes back too", now["video1"][3], ("shot-c.mov", 275, 100, 40))
 
     print("\nwhat it refuses")

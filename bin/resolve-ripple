@@ -148,7 +148,7 @@ def planned(before, report, at, by):
             want.append(dict(row, end=at + (by if piece["mode"] == "repeat" else 0)))
             expect_new.append(dict(row, start=piece["tail_start"],
                                    end=piece["tail_start"] + piece["tail"],
-                                   src_in=row["src_in"] + piece["head"]))
+                                   src_in=row["src_in"] + piece["skip"]))
         else:
             want.append(row)
     return want, expect_new
@@ -298,7 +298,7 @@ def ripple_one(resolve, project, timeline, at, by, args, work):
               f"again, so the cut between them is gone")
     print(f"  move    {len(report['moved'])} items, "
           f"{report['untouched']} untouched")
-    if report["split"] and args.straddle == "split":
+    if by > 0 and report["split"] and args.straddle == "split":
         print(f"  the {by}-frame hole at {timecode(at_doc + origin, fps)} is yours "
               f"to fill (--straddle repeat covers it with the shot running on)")
     if args.dry_run:

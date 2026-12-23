@@ -358,19 +358,21 @@ class Timeline:
                         report["extended"].append((where, item))
                     else:
                         head = at - item.start.frames
-                        if by < 0 and item.duration.frames - head < -by:
+                        if by < 0 and item.duration.frames - head <= -by:
                             raise DrtError(
                                 f"removing {-by} frames at {at} runs off the end of "
                                 f"{item.name!r} on {where}")
-                        tail_in = (item.src_in.frames + head) if item.src_in else None
-                        tail_duration = item.duration.frames - head
-                        self._clone_after(item, at + by, tail_in, tail_duration)
+                        gone = max(0, -by)      # removed frames belong to neither half
+                        tail_in = (item.src_in.frames + head + gone) if item.src_in else None
+                        tail_duration = item.duration.frames - head - gone
+                        tail_start = at + max(0, by)
+                        self._clone_after(item, tail_start, tail_in, tail_duration)
                         self._set(item.duration,
                                   head + (by if mode == "repeat" else 0))
                         report["split"].append(
                             {"where": where, "item": item, "mode": mode,
                              "head": head, "tail": tail_duration,
-                             "tail_start": at + by})
+                             "tail_start": tail_start, "skip": head + gone})
                 else:
                     report["untouched"] += 1
         self._grow_media_extents(by)
