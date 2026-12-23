@@ -1,4 +1,4 @@
-#!/Users/bkazez/Projects/arc/.venv/bin/python
+#!/usr/bin/env python3
 """Render a Resolve timeline, and refuse to write lossy audio onto a master.
 
     resolve-render TIMELINE --out DIR [--preset "H.265 Master"] [--name NAME]
@@ -79,6 +79,8 @@ def main():
     ap.add_argument("--bits", type=int, default=24)
     ap.add_argument("--rate", type=int, default=48000)
     ap.add_argument("--allow-lossy", action="store_true")
+    ap.add_argument("--marked", action="store_true",
+                    help="render from the timeline's in mark to its out mark")
     a = ap.parse_args()
 
     if a.codec not in LOSSLESS and not a.allow_lossy:
@@ -111,6 +113,13 @@ def main():
                 "SelectAllFrames": True,
                 "ExportAudio": True, "AudioCodec": a.codec,
                 "AudioBitDepth": a.bits, "AudioSampleRate": a.rate}
+    if a.marked:
+        marks = (t.GetMarkInOut() or {}).get("video") or {}
+        if "in" not in marks or "out" not in marks:
+            sys.exit(f"{a.timeline!r} has no in and out marks to render between")
+        settings.update(SelectAllFrames=False,
+                        MarkIn=t.GetStartFrame() + marks["in"],
+                        MarkOut=t.GetStartFrame() + marks["out"])
     if a.width:
         settings["FormatWidth"] = a.width
     if a.height:
