@@ -229,3 +229,17 @@ that `Save/Load Settings` is unavailable while currently in `Cam.Set` recall mod
 Both profiles assert resolution, 10-bit 4:2:2, real-time (not S&Q), audio
 present, frame rate, shutter angle, ISO ceiling (`<=2500`), S-Log3, and
 `focus: locked`.
+
+## Related hardware research
+
+Local purchase research for upgrading bodies, lenses, 3-hour USB-C PD power,
+and iPad multi-cam monitoring lives in `~/Projects/absurdlyoptimized/shopping/research/`:
+
+- `concert-2cam-3hr-rig-synthesis.html` — 2-camera 3-hour system synthesis (iPad
+  `Monitor & Control` vs. Canon/Panasonic/Blackmagic, USB-C PD UPS power banks,
+  FX3/FX30 fan `Off in Rec` near classical mics, and the ZV-E10 II v1.02 test).
+- `concert-emount-lightweight-lens-comparison.html` — zoom-only low-light
+  E-mount lens comparison (Sony 28–70 mm f/2 GM, Tamron 35–150 mm f/2–2.8, and
+  Tamron 28–75 mm f/2.8 + FX3).
+- `final/cinema-camera-comparison.html` — full-frame cinema body comparison
+  (FX3, Canon C50, Panasonic S5 IIX).
