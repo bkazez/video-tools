@@ -342,6 +342,12 @@ def validate_spec(spec):
         raise SpecError("audio must specify either 'wav' or 'continuo'")
     if audio.get("continuo"):
         c_cfg = audio["continuo"]
+        for bad_k in ("trim", "trims", "track_trims"):
+            if c_cfg.get(bad_k):
+                raise SpecError(
+                    f"Never use --trim band-aids on cno render (rejected audio.continuo.{bad_k}): "
+                    "balance belongs 100% in cno goal + cno mix"
+                )
         if "from_s" in c_cfg and "to_s" in c_cfg:
             a_dur = float(c_cfg["to_s"]) - float(c_cfg["from_s"])
             if abs(a_dur - dur) > 0.15:
@@ -914,6 +920,47 @@ def generate_linear_fade_raw(total_duration, fps, pic_fade, out_path):
     return n_frames, out_path
 
 
+def measure_leading_silence_ms(wav_path, threshold_db=-45.0, window_ms=10.0):
+    """Return ms of leading silence before first 10 ms window >= threshold_db (relative to peak)."""
+    sr, x = wavfile.read(wav_path)
+    if x.dtype == np.int16:
+        y = x.astype(np.float64) / 32768.0
+    elif x.dtype == np.int32:
+        y = x.astype(np.float64) / 2147483648.0
+    else:
+        y = x.astype(np.float64)
+    if y.ndim == 2:
+        mono = np.mean(y, axis=1)
+    else:
+        mono = y
+    peak = float(np.max(np.abs(mono))) if len(mono) else 0.0
+    if peak <= 1e-9:
+        return len(mono) * 1000.0 / float(sr)
+    # Use absolute threshold (-45 dBFS) capped by peak-38 dB so quiet passages still trigger cleanly
+    thresh_lin = min(10.0 ** (threshold_db / 20.0), peak * (10.0 ** (-35.0 / 20.0)))
+    hop = max(1, int(round(sr * (window_ms / 1000.0))))
+    n_win = len(mono) // hop
+    for w in range(n_win):
+        seg = mono[w * hop : (w + 1) * hop]
+        rms = float(np.sqrt(np.mean(seg * seg)))
+        if rms >= thresh_lin:
+            return w * window_ms
+    return len(mono) * 1000.0 / float(sr)
+
+
+def _check_leading_silence_gate(wav_path, audio_spec):
+    max_ms = audio_spec.get("max_leading_silence_ms", 150.0)
+    if max_ms is None:
+        return 0.0
+    lead_ms = measure_leading_silence_ms(wav_path)
+    if lead_ms > float(max_ms):
+        raise ReelError(
+            f"Leading dead air {lead_ms:.0f} ms exceeds max_leading_silence_ms={float(max_ms):.0f} ms "
+            f"in {wav_path} — trim the Reel start right to the first audible musical/vocal onset (<= 50 ms)!"
+        )
+    return lead_ms
+
+
 def _apply_constant_gain_and_anticlick(in_wav, out_wav, gain_db, anti_click_ms):
     sr, x = wavfile.read(in_wav)
     if x.dtype == np.int16:
@@ -947,6 +994,7 @@ def prepare_audio(spec, work_dir):
         wav_path = audio["wav"]
         if not os.path.isfile(wav_path):
             raise ReelError(f"audio.wav not found: {wav_path}")
+        _check_leading_silence_gate(wav_path, audio)
         if tail_fade_s > 0:
             v = subprocess.run(["cno", "fade", wav_path, "--tail"], capture_output=True, text=True)
             if v.returncode != 0:
@@ -1057,6 +1105,8 @@ def prepare_audio(spec, work_dir):
         final_wav = faded_wav
     else:
         final_wav = leveled_wav
+
+    _check_leading_silence_gate(final_wav, audio)
 
     save_audio = spec["audio"].get("save_processed_wav")
     if save_audio:

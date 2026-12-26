@@ -367,6 +367,43 @@ def test_camera_path_enforces_atadenoise_before_subpixel_zoompan(tmp_path):
     assert "d=1:s=1080x1920:fps=25" in shot0
 
 
+def test_leading_silence_gate_and_no_trim_bandaid(tmp_path):
+    sr = load_social_reel()
+    # 1. Reject --trim band-aid on audio.continuo
+    spec_trim = base_spec()
+    spec_trim["audio"] = {
+        "continuo": {
+            "project": "/tmp/p.cno",
+            "sequence": "Part 2",
+            "from_s": 100.0,
+            "to_s": 110.0,
+            "trim": {"Vln": -4.0},
+        }
+    }
+    with pytest.raises(sr.SpecError, match="--trim band-aids"):
+        sr.validate_spec(spec_trim)
+
+    # 2. Leading silence gate: 500 ms dead air MUST fail loud
+    rate = 48000
+    t = np.arange(int(2.0 * rate), dtype=np.float64) / rate
+    tone = 0.25 * np.sin(2.0 * np.pi * 440.0 * t)
+    dead = np.zeros_like(tone)
+    dead[int(0.5 * rate):] = tone[int(0.5 * rate):]
+    wav_dead = tmp_path / "dead_head.wav"
+    wavfile.write(str(wav_dead), rate, np.stack([dead, dead], axis=1).astype(np.float32))
+    assert sr.measure_leading_silence_ms(str(wav_dead)) >= 480.0
+    with pytest.raises(sr.ReelError, match="Leading dead air"):
+        sr._check_leading_silence_gate(str(wav_dead), {})
+
+    # 3. Immediate onset (20 ms pre-onset) MUST pass cleanly
+    imm = np.zeros_like(tone)
+    imm[int(0.02 * rate):] = tone[int(0.02 * rate):]
+    wav_imm = tmp_path / "immediate.wav"
+    wavfile.write(str(wav_imm), rate, np.stack([imm, imm], axis=1).astype(np.float32))
+    lead_ms = sr._check_leading_silence_gate(str(wav_imm), {})
+    assert lead_ms <= 50.0
+
+
 def test_end_to_end_synthetic_render_verify_and_atomic_inode(tmp_path):
     sr = load_social_reel()
     src_mp4 = tmp_path / "source.mp4"

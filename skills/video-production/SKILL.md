@@ -10,9 +10,12 @@ Resolve, another editor, or scripts.
 
 ## Fades: linear-light picture S-curve + `cno fade` audio, staggered past black
 
-- **Reels, Shorts, and social clips NEVER fade in.** Start frame 0 at full
-  brightness and full audio level (at most a 5–10 ms zero-crossing anti-click
-  audio ramp). Only full concert/performance films use a head fade-in.
+- **Reels, Shorts, and social clips NEVER fade in and NEVER open with dead air.**
+  Start frame 0 at full brightness and trim the opening right to the first
+  audible musical or vocal onset (`<= 50 ms` pre-onset, at most a 5–10 ms
+  zero-crossing anti-click audio ramp; `bin/social-reel` fails loud if leading
+  silence exceeds `150 ms`). Only full concert/performance films use a head
+  fade-in.
 
 Default fades look cheap for two separate reasons:
 
@@ -111,9 +114,15 @@ and after encoding:
   zero green cast or underexposed skin) + 2-stage 10-bit `atadenoise` applied
   on a static enclosing crop before any C∞ smootherstep virtual pan, single-pass
   from original camera footage.
-- Constant-gain audio (`cno mix` on a temp copy, never manual fader rides),
-  `-1.0 dBTP` peak guard, `cno fade --tail --shape loudness` (verified exit 0),
-  and 16-bit linear-light C∞ smootherstep picture fade-out staggered past black.
+- **NEVER use `--trim` band-aids on `cno render`.** Ensemble balance belongs
+  100% in `cno goal` (e.g. `under_lead_phon` / `--lead-phon`) + `cno mix`,
+  never patched with ad-hoc `--trim` flags during export. If `cno goal` +
+  `cno mix` cannot express or reach a requested balance, report the upstream
+  gap rather than hiding it behind `--trim`.
+- **Constant-gain audio** (`cno mix` on a temp copy, never manual fader rides),
+  zero leading dead air (`<= 150 ms` hard gate, target `<= 50 ms`), `-1.0 dBTP`
+  peak guard, `cno fade --tail --shape loudness` (verified exit 0), and 16-bit
+  linear-light C∞ smootherstep picture fade-out staggered past black.
 - Automated post-encode verification (`ffprobe` `bt709`/`yuv420p`/`9:16`/`+faststart`,
   `ebur128`, `frame-noise` clean thresholds) and atomic new-inode delivery.
 
