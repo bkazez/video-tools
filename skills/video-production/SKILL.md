@@ -80,9 +80,13 @@ Default fades look cheap for two separate reasons:
 
 ## Titles and captions
 
-- **One font only: Myriad Pro** (`MyriadPro-Semibold` / `MyriadPro-Regular`)
-  for every title, credit, and caption in a video or Reel. Never mix font
-  families or fall back to Georgia, serif, or generic system defaults.
+- **One font only: Myriad Pro, plain white only.** Use `MyriadPro-Semibold` /
+  `MyriadPro-Regular` in plain white across every title, credit, and caption in
+  a video or Reel. Never add accent colors (no gold, yellow, or colored
+  emphasis words) and never mix font families or fall back to Georgia/serif.
+- **Never add film grain.** Hold dark shadow LUT slopes under `1.0` and apply
+  clean temporal noise reduction before the LUT so camera sensor noise never
+  reads like added grain.
 
 ## Audio delivery and upstream fixes
 
