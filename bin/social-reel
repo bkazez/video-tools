@@ -411,6 +411,91 @@ def find_myriad_font(weight_name, size, font_dirs=None):
     )
 
 
+_CMAP_CACHE = {}
+
+
+def read_font_cmap(font_path):
+    """Parse OpenType/TrueType cmap table (formats 4 and 12) -> supported Unicode codepoints."""
+    key = os.path.abspath(font_path)
+    if key in _CMAP_CACHE:
+        return _CMAP_CACHE[key]
+    with open(key, "rb") as fh:
+        data = fh.read()
+    if len(data) < 12:
+        raise FontNotFoundError(f"Font file too small to contain OpenType header: {font_path}")
+    num_tables = struct.unpack(">H", data[4:6])[0]
+    cmap_off = None
+    for i in range(num_tables):
+        rec = data[12 + i * 16 : 12 + (i + 1) * 16]
+        if len(rec) < 16:
+            break
+        tag, _csum, off, _length = struct.unpack(">4sIII", rec)
+        if tag == b"cmap":
+            cmap_off = off
+            break
+    if cmap_off is None:
+        raise FontNotFoundError(f"Font lacks OpenType cmap table: {font_path}")
+    _ver, nsub = struct.unpack(">HH", data[cmap_off : cmap_off + 4])
+    codepoints = set()
+    for i in range(nsub):
+        pid, eid, rel = struct.unpack(">HHI", data[cmap_off + 4 + i * 8 : cmap_off + 12 + i * 8])
+        if (pid, eid) not in ((3, 10), (0, 4), (3, 1), (0, 3), (0, 0)):
+            continue
+        off = cmap_off + rel
+        fmt = struct.unpack(">H", data[off : off + 2])[0]
+        if fmt == 4:
+            seg_count = struct.unpack(">H", data[off + 6 : off + 8])[0] // 2
+            end_offs = off + 14
+            start_offs = end_offs + seg_count * 2 + 2
+            delta_offs = start_offs + seg_count * 2
+            range_offs = delta_offs + seg_count * 2
+            for s in range(seg_count):
+                end_c = struct.unpack(">H", data[end_offs + 2 * s : end_offs + 2 * s + 2])[0]
+                start_c = struct.unpack(">H", data[start_offs + 2 * s : start_offs + 2 * s + 2])[0]
+                delta = struct.unpack(">h", data[delta_offs + 2 * s : delta_offs + 2 * s + 2])[0]
+                roff = struct.unpack(">H", data[range_offs + 2 * s : range_offs + 2 * s + 2])[0]
+                if start_c == 0xFFFF:
+                    continue
+                for cp in range(start_c, end_c + 1):
+                    if roff == 0:
+                        gid = (cp + delta) & 0xFFFF
+                    else:
+                        g_pos = range_offs + 2 * s + roff + 2 * (cp - start_c)
+                        gid = struct.unpack(">H", data[g_pos : g_pos + 2])[0]
+                        if gid != 0:
+                            gid = (gid + delta) & 0xFFFF
+                    if gid != 0:
+                        codepoints.add(cp)
+        elif fmt == 12:
+            ngroups = struct.unpack(">I", data[off + 12 : off + 16])[0]
+            for g in range(ngroups):
+                sc, ec, sg = struct.unpack(">III", data[off + 16 + g * 12 : off + 28 + g * 12])
+                for idx, cp in enumerate(range(sc, ec + 1)):
+                    if sg + idx != 0:
+                        codepoints.add(cp)
+    _CMAP_CACHE[key] = codepoints
+    return codepoints
+
+
+def check_text_glyphs(text, font_path, label):
+    """Fail loud if any non-whitespace character is missing from the font's cmap (.notdef tofu)."""
+    supported = read_font_cmap(font_path)
+    missing = []
+    for ch in text:
+        if ch.isspace():
+            continue
+        if ord(ch) not in supported:
+            entry = f"{ch!r} (U+{ord(ch):04X})"
+            if entry not in missing:
+                missing.append(entry)
+    if missing:
+        hint = " (tip: replace U+2026 '…' with three ASCII periods '...')" if any("U+2026" in m for m in missing) else ""
+        raise CaptionGateError(
+            f"{label}: missing glyph(s) {', '.join(missing)} in {Path(font_path).name} "
+            f"for text {text!r} — would render as tofu box!{hint}"
+        )
+
+
 def _assert_achromatic_rgba(img, label):
     arr = np.asarray(img)
     visible = arr[..., 3] > 0
@@ -521,8 +606,10 @@ def render_captions(spec, out_dir, font_dirs=None):
 
         rows = []
         for txt in primary_lines:
+            check_text_glyphs(txt, main_path, f"{cid} primary")
             rows.append(("primary", txt, f_main, (255, 255, 255, 255)))
         for txt in trans_lines:
+            check_text_glyphs(txt, sub_path, f"{cid} translation")
             rows.append(("translation", txt, f_sub, (245, 245, 245, 242)))
 
         # Compute y positions for each row
@@ -1038,12 +1125,13 @@ def build_ffmpeg_plan(spec, grade_info, caption_info, fade_raw_path, audio_path,
         if nr_pre:
             chain.append(nr_pre)
 
-        if base_lut or grade_lut:
+        shot_grade_lut = (grade_info.get("shot_luts") or {}).get(i, grade_lut)
+        if base_lut or shot_grade_lut:
             chain.append("format=gbrpf32le")
             if base_lut:
                 chain.append(f"lut3d='{_escape_lut_path(base_lut)}'")
-            if grade_lut:
-                chain.append(f"lut3d='{_escape_lut_path(grade_lut)}'")
+            if shot_grade_lut:
+                chain.append(f"lut3d='{_escape_lut_path(shot_grade_lut)}'")
 
         if nr_post:
             chain.append(nr_post)
@@ -1360,8 +1448,14 @@ def run_pipeline(spec, out_override=None, work_dir=None, keep_temp=False, check_
     os.makedirs(wdir, exist_ok=True)
 
     try:
-        # 1. Build & verify grade LUT
+        # 1. Build & verify grade LUT (plus optional per-shot grade LUTs!)
         grade_info = build_and_verify_grade_lut(spec.get("grade"), wdir)
+        shot_luts = {}
+        for idx, shot in enumerate(spec.get("shots", [])):
+            if shot.get("grade_lut"):
+                sl = build_and_verify_grade_lut({"cube": shot["grade_lut"]}, wdir)
+                shot_luts[idx] = sl["grade_lut"]
+        grade_info["shot_luts"] = shot_luts
 
         # 2. Render & audit all plain-white Myriad Pro captions (safe-zone + achromatic gate)
         cap_dir = os.path.join(wdir, "caps")

@@ -242,6 +242,30 @@ def test_caption_rendering_equal_size_achromatic_and_safe_zone(tmp_path):
         sr.render_captions(spec_low, str(tmp_path / "caps_low"))
 
 
+def test_glyph_coverage_gate_blocks_missing_tofu_glyphs(tmp_path):
+    sr = load_social_reel()
+    # U+2026 horizontal ellipsis is missing from MyriadVariableConcept (caused 'an☒' / 're from☒')
+    # and U+2603 snowman is missing from every Myriad Pro face — both must fail loud!
+    for bad_text in ("Je doekjes zijn van…", "Happy holidays ☃"):
+        spec = base_spec()
+        spec["captions"]["items"][0]["lines"] = [bad_text]
+        with pytest.raises(sr.CaptionGateError, match="missing glyph"):
+            sr.render_captions(spec, str(tmp_path / "caps_missing"))
+
+    # Missing glyph in translation line must ALSO fail loud!
+    spec_t = base_spec()
+    spec_t["captions"]["items"][0]["translation"] = "Your swaddling cloths are from…"
+    with pytest.raises(sr.CaptionGateError, match="U\\+2026"):
+        sr.render_captions(spec_t, str(tmp_path / "caps_missing_trans"))
+
+    # Valid ASCII three-dot ellipsis + em-dash + curly quotes must PASS cleanly!
+    spec_ok = base_spec()
+    spec_ok["captions"]["items"][0]["lines"] = ["Je doekjes zijn van..."]
+    spec_ok["captions"]["items"][0]["translation"] = "Your swaddling cloths are from..."
+    res = sr.render_captions(spec_ok, str(tmp_path / "caps_valid_ellipsis"))
+    assert len(res["items"]) == 1
+
+
 def test_filtergraph_applies_atadenoise_before_virtual_pan_and_linear_fade(tmp_path):
     sr = load_social_reel()
     spec = base_spec()

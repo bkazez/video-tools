@@ -103,6 +103,8 @@ and after encoding:
 - Zero head fade-in (`head_fade_in_s = 0.0`, frame 0 at 100% brightness, 6 ms
   zero-crossing audio anti-click ramp only).
 - Plain-white Myriad Pro captions with equal-size lighter-weight translations,
+  checked against the font's OpenType `cmap` (failing loud on any missing
+  `.notdef` tofu glyph such as `U+2026` `…` in `MyriadVariableConcept`),
   pixel-checked for achromatic RGB and IG Reels safe zones (`x ∈ [90..940]`,
   `y ∈ [210..1480]`) before encoding.
 - Honest grade LUT check via `build-grade-lut` (dark shadow slope `< 1.0`,
