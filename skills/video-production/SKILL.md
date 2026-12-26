@@ -13,9 +13,9 @@ Resolve, another editor, or scripts.
 - **Reels, Shorts, and social clips NEVER fade in and NEVER open with dead air.**
   Start frame 0 at full brightness and trim the opening right to the first
   audible musical or vocal onset (`<= 50 ms` pre-onset, at most a 5–10 ms
-  zero-crossing anti-click audio ramp; `bin/social-reel` fails loud if leading
-  silence exceeds `150 ms`). Only full concert/performance films use a head
-  fade-in.
+  zero-crossing anti-click audio ramp; `cno video export --profile reels` fails
+  loud if leading silence exceeds `150 ms`). Only full concert/performance films
+  use a head fade-in.
 
 Default fades look cheap for two separate reasons:
 
@@ -93,44 +93,66 @@ Default fades look cheap for two separate reasons:
   purely by **lighter font weight** (`MyriadPro-Light` / `MyriadPro-LightIt`
   or `MyriadVariableConcept` Light / Light Italic vs `Semibold` primary) —
   never shrink the translation font size.
-- **Never add film grain.** Hold dark shadow LUT slopes under `1.0` and apply
-  2-stage 10-bit adaptive temporal `atadenoise` (never `hqdn3d` IIR smearing)
-  before any virtual pan so camera sensor noise never reads like added grain.
+- **Never add film grain, never use `hqdn3d`, and never stack heavy temporal NR on faces.**
+  Grade natively in float32 from camera log (`S-Log3 / S-Gamut3.Cine` -> scene-linear
+  WB + exposure + highlight roll-off + video-black toe -> ONE Rec.709 ODT; never stack
+  a Rec.709 curve LUT on top of an already-baked `LC-709` LUT). Hold dark shadow slopes
+  under `1.0` with proper video black (`~14–16/255`, never crushed `< 10` or washed
+  milky grey `> 28`), use at most single-stage gentle temporal `atadenoise` (`s <= 5`,
+  `0b <= 0.08`, never `s=11`/`15`/`17` which tears moving faces into ghost speckles)
+  before any virtual pan, and encode dark concert footage with `-crf 14` + `aq-mode=3`.
 
-## Deterministic Reel pipeline (`bin/social-reel`)
+## Deterministic broadcast & Reel pipeline (`cno video`)
 
-For every social-media Reel, drive the build through `~/Projects/video-tools/bin/social-reel SPEC.json`
-instead of ad-hoc scripts. It deterministically enforces every house rule before
-and after encoding:
+For every social-media Reel and broadcast export, drive the build natively through
+`cno video` inside the real `.cno` project instead of standalone scripts:
 
-- Zero head fade-in (`head_fade_in_s = 0.0`, frame 0 at 100% brightness, 6 ms
-  zero-crossing audio anti-click ramp only).
-- Plain-white Myriad Pro captions with equal-size lighter-weight translations,
-  checked against the font's OpenType `cmap` (failing loud on any missing
-  `.notdef` tofu glyph such as `U+2026` `…` in `MyriadVariableConcept`),
-  pixel-checked for achromatic RGB and IG Reels safe zones (`x ∈ [90..940]`,
-  `y ∈ [210..1480]`) before encoding.
-- Honest grade LUT check via `build-grade-lut` (dark shadow slope `< 1.0`,
-  zero green cast or underexposed skin) + 2-stage 10-bit `atadenoise` applied
-  on a static enclosing crop before any C∞ smootherstep virtual pan, single-pass
-  from original camera footage.
-- **NEVER use `--trim` band-aids on `cno render`.** Ensemble balance belongs
-  100% in `cno goal` (e.g. `under_lead_phon` / `--lead-phon`) + `cno mix`,
-  never patched with ad-hoc `--trim` flags during export. If `cno goal` +
-  `cno mix` cannot express or reach a requested balance, report the upstream
-  gap rather than hiding it behind `--trim`.
-- **Real Continuo project Master region (`audio.continuo`):** Commit the mix
-  goal and Master sequence Reel region (`--fade-in 0.006 --fade-in-shape linear
-  --fade-out <S> --fade-out-shape loudness`) directly in the real `.cno`/`.arc`
-  project and have `bin/social-reel` render that Master region directly
-  (`audio.continuo.{project, sequence: "Master", region}`) — never clone `.cno`
-  projects into `/tmp` or post-patch standalone fades on orphan WAVs. Enforces
-  constant gain only (never manual fader rides), zero leading dead air
-  (`<= 150 ms` hard gate, target `<= 50 ms`), `-1.0 dBTP` peak guard, native
-  tail fade verification (`cno fade --tail` exit 0), and 16-bit linear-light
-  C∞ smootherstep picture fade-out staggered past black.
-- Automated post-encode verification (`ffprobe` `bt709`/`yuv420p`/`9:16`/`+faststart`,
-  `ebur128`, `frame-noise` clean thresholds) and atomic new-inode delivery.
+```bash
+cno video log set PROJ.cno CAM.MP4 --log slog3-sgamut3cine
+cno video grade solve PROJ.cno CAM.MP4 --name main
+cno video grade check PROJ.cno main
+cno video seq PROJ.cno new reel --fps 25 --size 3840x2160
+cno video seq PROJ.cno bind reel --sequence Master --region "Song (Reel)"
+cno video seq PROJ.cno fade reel --start 26.0 --end 28.5
+cno video cut PROJ.cno reel add --picture CAM.MP4 --start 0 --end 30 --in 12.5 --grade main
+cno video frame PROJ.cno reel #1 --aspect vertical --keyframes '[{"t":0,"x":760,"y":240,"w":864},{"t":10,"x":1740,"y":0,"w":1215}]'
+cno video sub PROJ.cno reel add --start 0.5 --end 3.5 --text "O kindeke teer," --translation "O tender child,"
+cno video export PROJ.cno reel --profile reels --verify --out reel.mp4
+```
+
+`cno video` deterministically enforces every house rule before and after encoding:
+
+- **Broadcast scene-referred float32 log processing:** `cno video grade solve`
+  applies scene-linear white balance before highlight roll-off and ONE Rec.709
+  ODT, baked into a 65³ `.cube` applied in `gbrpf32le` (32-bit float). Refuses
+  re-grading delivery copies when a camera original exists.
+- **Crushed-black, washed-black, and noise-introduced gates:** `cno video grade check`
+  and `cno video export --verify` gate dark shadow slope `< 1.0`, LUT video-black
+  toe (`16 -> >= 12/255`, `0 -> <= 20/255`), delivered shadow clipping (`p1 >= 10/255`,
+  `Y <= 4` fraction `<= 2%`), washed blacks, and source-vs-delivered luma & chroma
+  noise introduced (`< 0.50%`).
+- **Motion-safe NR & dark-scene AQ:** Single-stage gentle `atadenoise` (`s <= 5`,
+  `0b <= 0.08`) on the static enclosing crop before float32 LUT and subpixel C∞
+  smootherstep fluid-head `--keyframes` (`zoompan`), rejecting `hqdn3d`, film
+  grain, and heavy `s > 7` face-tearing temporal NR; H.264 defaults to `-crf 14`
+  with `-x264-params aq-mode=3`.
+- **Zero head fade-in & direct Master sequence region audio:** Frame 0 starts at
+  100% brightness (`--fade-in > 0` refused on Reels). `cno video seq bind --sequence Master --region NAME`
+  renders read-only directly from the real `.cno` project (zero `/tmp` clones,
+  zero `--trim` band-aids — balance belongs in `cno goal` + `cno mix`). Enforces
+  `<= 150 ms` leading-silence gate, `<= -1.0 dBTP` true peak, native `cno fade`
+  tail verification, and 16-bit linear-light C∞ smootherstep picture fade-out
+  staggered `>= 0.5 s` past black.
+- **Plain-white Myriad Pro captions with OpenType `cmap` & safe-zone gates:**
+  Native CoreText/CoreGraphics PNG overlays with neutral black smoothstep scrim,
+  equal-size lighter-weight translations (`--translation`), OpenType `cmap`
+  verification (failing loud on any missing `.notdef` tofu glyph such as `U+2026`),
+  pixel-exact achromatic RGB check, and IG Reels safe-zone gate (`x ∈ [90..940]`,
+  `y ∈ [250..1480]`) before encoding.
+- **Post-encode verification & atomic delivery:** Checks `+faststart` (`moov`
+  before `mdat`), `bt709`/`yuv420p`/`tv`/`9:16`, zero leading black frames,
+  shadows, and noise on a same-volume staging file, then atomically renames
+  onto `--out` (fresh inode; failed gates leave any existing file untouched).
 
 ## Audio delivery and upstream fixes
 
