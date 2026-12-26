@@ -37,6 +37,41 @@ import sys
 import numpy as np
 
 LUMA = np.array([0.2126, 0.7152, 0.0722])
+NEUTRAL_KEYWORDS = (
+    "white", "paper", "neutral", "gray", "grey", "sheet",
+    "wall", "shirt", "collar", "stone", "plaster",
+)
+SKIN_KEYWORDS = ("skin", "face", "cheek", "forehead", "hand", "neck")
+
+
+def probe_warnings(label, out_rgb):
+    """Return deterministic grade warnings for a labelled output probe (0-255 RGB)."""
+    warnings = []
+    name = label or "probe"
+    lower = name.lower()
+    r, g, b = float(out_rgb[0]), float(out_rgb[1]), float(out_rgb[2])
+    rg = r / max(g, 1e-6)
+    bg = b / max(g, 1e-6)
+    luma = float(out_rgb @ LUMA)
+    pct = luma / 2.55
+
+    is_neutral = any(k in lower for k in NEUTRAL_KEYWORDS)
+    is_skin = any(k in lower for k in SKIN_KEYWORDS)
+
+    if is_neutral and rg < 0.985 and bg < 0.985:
+        warnings.append(
+            f"WARNING: {name} has a green cast (R/G={rg:.3f}, B/G={bg:.3f}) — lower G or raise R & B."
+        )
+    if is_skin:
+        if luma < 145.0:
+            warnings.append(
+                f"WARNING: {name} is underexposed (luma {luma:.1f}, {pct:.0f}% of full; target 60-70% / 150-180)."
+            )
+        if rg < 1.05:
+            warnings.append(
+                f"WARNING: {name} looks greenish/sallow (R/G={rg:.3f}; healthy skin has R clearly above G)."
+            )
+    return warnings, (is_neutral and not (rg < 0.985 and bg < 0.985))
 
 
 def monotone_curve(points):
@@ -185,6 +220,8 @@ def main():
     if worst > 2.0:
         print(f"\nWARNING: peak channel noise gain is {worst:.2f}x (>2.0x) — expect visible grain/chroma blotching unless footage is denoised first.")
 
+    neutral_probe_clean = False
+    probe_issues = []
     for spec in args.probe:
         colour, _, label = spec.partition(":")
         c = np.array([float(v) for v in colour.split(",")]) / 255.0
@@ -195,6 +232,17 @@ def main():
         print(f"   luma {before @ LUMA:.1f} -> {o @ LUMA:.1f} ({o @ LUMA / 2.55:.0f}% of full)"
               f"   R/G {before[0] / before[1]:.3f} -> {o[0] / o[1]:.3f}"
               f"   B/G {before[2] / before[1]:.3f} -> {o[2] / o[1]:.3f}")
+        warnings, clean_neutral = probe_warnings(label, o)
+        neutral_probe_clean = neutral_probe_clean or clean_neutral
+        for msg in warnings:
+            probe_issues.append(msg)
+            print(f"   {msg}")
+
+    if wb[0] < wb[1] * 0.98 and wb[2] < wb[1] * 0.98 and not neutral_probe_clean:
+        print(
+            f"\nWARNING: --wb ({args.wb}) pushes green above both R and B — "
+            "this adds a green cast unless a neutral probe proves otherwise."
+        )
 
 
 if __name__ == "__main__":

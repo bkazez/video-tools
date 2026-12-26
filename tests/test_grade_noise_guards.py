@@ -55,3 +55,38 @@ def test_frame_noise_verdict_catches_chroma_blowup():
     clean = fn.verdict(0.40, 0.35)
     assert clean.startswith("clean")
     assert "CHROMA" not in clean.upper()
+
+
+def test_build_grade_lut_flags_green_cast_and_underexposed_skin(tmp_path):
+    cube = tmp_path / "green_dark.cube"
+    res = subprocess.run(
+        [
+            sys.executable, str(ROOT / "bin" / "build-grade-lut"),
+            "--wb", "0.90,1.00,0.88",
+            "--point", "0:0", "--point", "16:14", "--point", "128:135", "--point", "255:255",
+            "--probe", "210,200,210:white_paper",
+            "--probe", "130,115,95:lit_face",
+            "--out", str(cube),
+        ],
+        capture_output=True, text=True, check=True,
+    )
+    assert "white_paper has a green cast" in res.stdout
+    assert "lit_face is underexposed" in res.stdout
+    assert "pushes green above both R and B" in res.stdout
+
+
+def test_build_grade_lut_passes_neutral_white_and_lit_skin(tmp_path):
+    cube = tmp_path / "honest.cube"
+    res = subprocess.run(
+        [
+            sys.executable, str(ROOT / "bin" / "build-grade-lut"),
+            "--wb", "0.98,0.96,1.04",
+            "--point", "0:0", "--point", "16:15", "--point", "110:155",
+            "--point", "180:215", "--point", "255:255",
+            "--probe", "190,192,180:white_paper",
+            "--probe", "145,115,90:lit_face",
+            "--out", str(cube),
+        ],
+        capture_output=True, text=True, check=True,
+    )
+    assert "WARNING:" not in res.stdout

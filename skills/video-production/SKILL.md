@@ -10,6 +10,10 @@ Resolve, another editor, or scripts.
 
 ## Fades: linear-light picture S-curve + `cno fade` audio, staggered past black
 
+- **Reels, Shorts, and social clips NEVER fade in.** Start frame 0 at full
+  brightness and full audio level (at most a 5–10 ms zero-crossing anti-click
+  audio ramp). Only full concert/performance films use a head fade-in.
+
 Default fades look cheap for two separate reasons:
 
 - **Picture (inside the NLE, never a post-render ffmpeg re-encode):** Do video
@@ -74,6 +78,12 @@ Default fades look cheap for two separate reasons:
   consonant closure or breath, hold through the last synced vowel and cut
   ~150–200 ms before the mismatch, never a full second early.
 
+## Titles and captions
+
+- **One font only: Myriad Pro** (`MyriadPro-Semibold` / `MyriadPro-Regular`)
+  for every title, credit, and caption in a video or Reel. Never mix font
+  families or fall back to Georgia, serif, or generic system defaults.
+
 ## Audio delivery and upstream fixes
 
 - **Uncompressed PCM audio.** Deliver 24-bit 48 kHz PCM (`pcm_s24le`), never
@@ -91,6 +101,8 @@ Default fades look cheap for two separate reasons:
   project directory (e.g. in scratch or `/tmp` on the same volume — never leave
   hidden `.tmp` dotfiles inside `Renders/`), atomically `mv -f` onto the target
   path (new inode), and then `open -g`.
-- **Encode once from the highest-quality master** (see `hdr-footage` for HLG/HDR
-  color tags and single-encode rules; `colour-grading` for measured grading and
+- **Grade properly and encode once from the highest-quality master** (see
+  `hdr-footage` for HLG/HDR color tags and single-encode rules; `colour-grading`
+  for measured grading — neutral whites with zero green cast, lit skin at
+  60–70% / 150–180, visually verified on rendered stills before delivery — and
   `frame-noise`).
