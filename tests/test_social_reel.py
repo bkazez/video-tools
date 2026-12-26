@@ -404,6 +404,82 @@ def test_leading_silence_gate_and_no_trim_bandaid(tmp_path):
     assert lead_ms <= 50.0
 
 
+def test_continuo_master_region_direct_render_no_tmp_copy(tmp_path, monkeypatch):
+    sr = load_social_reel()
+    real_proj = tmp_path / "RealConcert.cno"
+    real_proj.write_bytes(b"mock-cno")
+
+    # 1. Reject throwaway /tmp mix config in audio.continuo
+    spec_bad = base_spec()
+    spec_bad["audio"] = {
+        "continuo": {
+            "project": str(real_proj),
+            "sequence": "Part 2",
+            "from_s": 0.0,
+            "to_s": 10.0,
+            "mix": {"from_s": 0.0, "to_s": 10.0, "lead": "Voc"},
+        }
+    }
+    with pytest.raises(sr.SpecError, match="Never run throwaway cno mix"):
+        sr.validate_spec(spec_bad)
+
+    # 2. Accept Master sequence region directly from real .cno project
+    spec_ok = base_spec()
+    spec_ok["audio"] = {
+        "continuo": {
+            "project": str(real_proj),
+            "sequence": "Master",
+            "region": "Lehrer - A Christmas Carol (Reel)",
+        },
+        "constant_gain_db": 0.0,
+        "true_peak_limit_dbtp": -1.0,
+    }
+    sr.validate_spec(spec_ok)
+
+    # 3. Mock `cno` on PATH and prove prepare_audio renders DIRECTLY from real_proj (no work.cno clone, no fade --out post-patch!)
+    bin_dir = tmp_path / "mockbin"
+    bin_dir.mkdir()
+    call_log = tmp_path / "cno_calls.log"
+    mock_cno = bin_dir / "cno"
+    mock_cno.write_text(
+        f"""#!/usr/bin/env python3
+import sys, numpy as np
+from scipy.io import wavfile
+with open({str(call_log)!r}, "a") as f:
+    f.write(" ".join(sys.argv[1:]) + "\\n")
+if sys.argv[1] == "render":
+    out_idx = sys.argv.index("--out") + 1
+    out_wav = sys.argv[out_idx]
+    rate = 48000
+    t = np.arange(int(2.0 * rate), dtype=np.float64) / rate
+    sig = 0.25 * np.sin(2.0 * np.pi * 440.0 * t)
+    # Smooth native tail fade on last 0.5s
+    fade = np.linspace(1.0, 0.0, int(0.5 * rate))
+    sig[-len(fade):] *= fade
+    wavfile.write(out_wav, rate, np.stack([sig, sig], axis=1).astype(np.float32))
+    sys.exit(0)
+if sys.argv[1] == "fade":
+    # Must ONLY be verification (`--tail`, NEVER `--out` post-patching!)
+    assert "--out" not in sys.argv, f"Unexpected post-patch fade: {{sys.argv}}"
+    sys.exit(0)
+sys.exit(1)
+"""
+    )
+    mock_cno.chmod(0o755)
+    monkeypatch.setenv("PATH", f"{bin_dir}:{os.environ.get('PATH', '')}")
+
+    work_dir = tmp_path / "work"
+    work_dir.mkdir()
+    out_wav = sr.prepare_audio(spec_ok, str(work_dir))
+    assert os.path.isfile(out_wav)
+    # Prove NO /tmp clone of the .cno project was ever created!
+    assert not (work_dir / "work.cno").exists()
+    calls = call_log.read_text().splitlines()
+    assert len(calls) == 2
+    assert f"render {real_proj.resolve()} --sequence Master --region Lehrer - A Christmas Carol (Reel)" in calls[0]
+    assert calls[1].startswith("fade ") and "--tail" in calls[1] and "--out" not in calls[1]
+
+
 def test_end_to_end_synthetic_render_verify_and_atomic_inode(tmp_path):
     sr = load_social_reel()
     src_mp4 = tmp_path / "source.mp4"

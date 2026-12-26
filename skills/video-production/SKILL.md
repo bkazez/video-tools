@@ -119,10 +119,16 @@ and after encoding:
   never patched with ad-hoc `--trim` flags during export. If `cno goal` +
   `cno mix` cannot express or reach a requested balance, report the upstream
   gap rather than hiding it behind `--trim`.
-- **Constant-gain audio** (`cno mix` on a temp copy, never manual fader rides),
-  zero leading dead air (`<= 150 ms` hard gate, target `<= 50 ms`), `-1.0 dBTP`
-  peak guard, `cno fade --tail --shape loudness` (verified exit 0), and 16-bit
-  linear-light C∞ smootherstep picture fade-out staggered past black.
+- **Real Continuo project Master region (`audio.continuo`):** Commit the mix
+  goal and Master sequence Reel region (`--fade-in 0.006 --fade-in-shape linear
+  --fade-out <S> --fade-out-shape loudness`) directly in the real `.cno`/`.arc`
+  project and have `bin/social-reel` render that Master region directly
+  (`audio.continuo.{project, sequence: "Master", region}`) — never clone `.cno`
+  projects into `/tmp` or post-patch standalone fades on orphan WAVs. Enforces
+  constant gain only (never manual fader rides), zero leading dead air
+  (`<= 150 ms` hard gate, target `<= 50 ms`), `-1.0 dBTP` peak guard, native
+  tail fade verification (`cno fade --tail` exit 0), and 16-bit linear-light
+  C∞ smootherstep picture fade-out staggered past black.
 - Automated post-encode verification (`ffprobe` `bt709`/`yuv420p`/`9:16`/`+faststart`,
   `ebur128`, `frame-noise` clean thresholds) and atomic new-inode delivery.
 

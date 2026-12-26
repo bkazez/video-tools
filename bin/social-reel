@@ -342,13 +342,27 @@ def validate_spec(spec):
         raise SpecError("audio must specify either 'wav' or 'continuo'")
     if audio.get("continuo"):
         c_cfg = audio["continuo"]
+        if not c_cfg.get("project"):
+            raise SpecError("audio.continuo requires 'project' pointing to the real .cno/.arc file")
         for bad_k in ("trim", "trims", "track_trims"):
             if c_cfg.get(bad_k):
                 raise SpecError(
                     f"Never use --trim band-aids on cno render (rejected audio.continuo.{bad_k}): "
                     "balance belongs 100% in cno goal + cno mix"
                 )
-        if "from_s" in c_cfg and "to_s" in c_cfg:
+        if c_cfg.get("mix"):
+            raise SpecError(
+                "Never run throwaway cno mix on a /tmp copy (rejected audio.continuo.mix): "
+                "commit the mix goal and Master sequence region directly in the real .cno/.arc project, "
+                "then reference it via audio.continuo.{project, sequence:'Master', region}"
+            )
+        has_region = bool(c_cfg.get("region"))
+        has_span = "from_s" in c_cfg and "to_s" in c_cfg
+        if not has_region and not has_span:
+            raise SpecError(
+                "audio.continuo requires 'region' (on a Master sequence) or 'from_s'+'to_s'"
+            )
+        if has_span:
             a_dur = float(c_cfg["to_s"]) - float(c_cfg["from_s"])
             if abs(a_dur - dur) > 0.15:
                 raise SpecError(
@@ -976,9 +990,10 @@ def _apply_constant_gain_and_anticlick(in_wav, out_wav, gain_db, anti_click_ms):
         y *= 10.0 ** (float(gain_db) / 20.0)
 
     # Half-cosine zero-crossing head anti-click ramp ONLY (5-10 ms, never audible fade-in)
-    ramp_n = min(len(y), max(1, int(round((anti_click_ms / 1000.0) * sr))))
-    ramp = 0.5 * (1.0 - np.cos(np.pi * np.arange(ramp_n, dtype=np.float64) / ramp_n))
-    y[:ramp_n] *= ramp[:, None]
+    if anti_click_ms > 0.0:
+        ramp_n = min(len(y), max(1, int(round((anti_click_ms / 1000.0) * sr))))
+        ramp = 0.5 * (1.0 - np.cos(np.pi * np.arange(ramp_n, dtype=np.float64) / ramp_n))
+        y[:ramp_n] *= ramp[:, None]
     wavfile.write(out_wav, sr, y.astype(np.float32))
     return sr, len(y) / float(sr)
 
@@ -1004,63 +1019,39 @@ def prepare_audio(spec, work_dir):
                 )
         return wav_path
 
+    rendered_from_master_region = False
     if audio.get("continuo"):
         c_cfg = audio["continuo"]
         src_proj = Path(c_cfg["project"]).resolve()
         if not src_proj.is_file():
             raise ReelError(f"Continuo project not found: {src_proj}")
-        # Work strictly on a temp copy + symlinked Media; NEVER modify the original project!
-        work_cno = os.path.join(work_dir, "work.cno")
-        shutil.copy2(src_proj, work_cno)
-        media_src = src_proj.parent / "Media"
-        if media_src.exists():
-            os.symlink(media_src, os.path.join(work_dir, "Media"))
-
-        seq = c_cfg["sequence"]
-        mix_cfg = c_cfg.get("mix")
-        if mix_cfg:
-            if mix_cfg.get("own_master", True):
-                subprocess.run(
-                    ["cno", "sequence", "set", work_cno, seq, "--own-master"],
-                    check=True,
-                    capture_output=True,
-                    text=True,
-                )
-            cmd = [
-                "cno", "mix", work_cno,
-                "--sequence", seq,
-                "--from", f"{float(mix_cfg['from_s']):.3f}",
-                "--to", f"{float(mix_cfg['to_s']):.3f}",
-                "--lead", str(mix_cfg["lead"]),
-                "--lead-phon", f"{float(mix_cfg.get('lead_phon', 2.0)):g}",
-                "--lead-tol-phon", f"{float(mix_cfg.get('lead_tol_phon', 0.5)):g}",
-                "--force",
-            ]
-            subprocess.run(cmd, check=True)
-
+        seq = str(c_cfg.get("sequence") or "Master")
         raw_wav = os.path.join(work_dir, "audio_raw_f32.wav")
-        subprocess.run(
-            [
-                "cno", "render", work_cno,
-                "--sequence", seq,
-                "--from", f"{float(c_cfg['from_s']):.3f}",
-                "--to", f"{float(c_cfg['to_s']):.3f}",
-                "--rate", "48000",
-                "--bits", "32",
-                "--out", raw_wav,
-                "--quiet",
-            ],
-            check=True,
-        )
+        # Render directly (read-only) from the real committed .cno/.arc project — never clone to /tmp!
+        cmd = [
+            "cno", "render", str(src_proj),
+            "--sequence", seq,
+        ]
+        if c_cfg.get("region"):
+            cmd.extend(["--region", str(c_cfg["region"])])
+            rendered_from_master_region = True
+        else:
+            cmd.extend(["--from", f"{float(c_cfg['from_s']):.3f}", "--to", f"{float(c_cfg['to_s']):.3f}"])
+        cmd.extend(["--rate", "48000", "--bits", "32", "--out", raw_wav, "--quiet"])
+        subprocess.run(cmd, check=True)
     else:
         raw_wav = audio["wav"]
         if not os.path.isfile(raw_wav):
             raise ReelError(f"audio.wav not found: {raw_wav}")
 
-    # Constant gain + 6 ms zero-crossing head anti-click ramp
+    # Constant gain + zero-crossing head anti-click ramp (skipped when already applied by Master region)
     gain_db = float(audio.get("constant_gain_db", 0.0))
     const_wav = os.path.join(work_dir, "audio_const_f32.wav")
-    _apply_constant_gain_and_anticlick(raw_wav, const_wav, gain_db, anti_click_ms)
+    eff_anticlick_ms = 0.0 if (rendered_from_master_region and not audio.get("force_anticlick", False)) else anti_click_ms
+    if rendered_from_master_region and gain_db == 0.0 and eff_anticlick_ms == 0.0:
+        shutil.copy2(raw_wav, const_wav)
+    else:
+        _apply_constant_gain_and_anticlick(raw_wav, const_wav, gain_db, eff_anticlick_ms)
 
     # 4x-oversampled true-peak guard limiter (-1.0 dBTP -> 0.88 linear ceiling ~ -1.11 dBTP)
     tp_db = float(audio.get("true_peak_limit_dbtp", -1.0))
@@ -1075,7 +1066,22 @@ def prepare_audio(spec, work_dir):
         check=True,
     )
 
-    if tail_fade_s > 0.0:
+    if rendered_from_master_region and not audio.get("override_project_fade", False):
+        # Master sequence region owns its native `--fade-out-shape loudness` fade; verify it, never post-patch!
+        verify_tail = bool(audio.get("verify_tail_fade", True))
+        if verify_tail:
+            verify = subprocess.run(
+                ["cno", "fade", leveled_wav, "--tail"],
+                capture_output=True,
+                text=True,
+            )
+            if verify.returncode != 0:
+                raise ReelError(
+                    f"Master region native tail fade failed `cno fade --tail` verification (exit {verify.returncode}):\n"
+                    f"{verify.stdout}\n{verify.stderr}"
+                )
+        final_wav = leveled_wav
+    elif tail_fade_s > 0.0:
         faded_wav = os.path.join(work_dir, "audio_final.wav")
         # Standalone `cno fade` exits 1 when the *input* tail was audible even after writing --out
         subprocess.run(
@@ -1553,6 +1559,7 @@ def atomic_deliver(src_path, dest_path):
     os.close(fd)
     try:
         shutil.copyfile(src_path, tmp_name)
+        os.chmod(tmp_name, 0o644)
         with open(tmp_name, "rb") as fh:
             os.fsync(fh.fileno())
         os.replace(tmp_name, str(dest))
