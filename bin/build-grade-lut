@@ -42,6 +42,7 @@ NEUTRAL_KEYWORDS = (
     "wall", "shirt", "collar", "stone", "plaster",
 )
 SKIN_KEYWORDS = ("skin", "face", "cheek", "forehead", "hand", "neck")
+SHADOW_KEYWORDS = ("black", "shadow", "dark", "jacket", "suit", "hair", "dress", "coat")
 
 
 def probe_warnings(label, out_rgb):
@@ -57,6 +58,7 @@ def probe_warnings(label, out_rgb):
 
     is_neutral = any(k in lower for k in NEUTRAL_KEYWORDS)
     is_skin = any(k in lower for k in SKIN_KEYWORDS)
+    is_shadow = any(k in lower for k in SHADOW_KEYWORDS)
 
     if is_neutral and rg < 0.985 and bg < 0.985:
         warnings.append(
@@ -71,6 +73,10 @@ def probe_warnings(label, out_rgb):
             warnings.append(
                 f"WARNING: {name} looks greenish/sallow (R/G={rg:.3f}; healthy skin has R clearly above G)."
             )
+    if is_shadow and luma < 10.0:
+        warnings.append(
+            f"WARNING: {name} has crushed blacks (luma {luma:.1f} < 10; video black sits around 14-18, not 0)."
+        )
     return warnings, (is_neutral and not (rg < 0.985 and bg < 0.985))
 
 
@@ -219,6 +225,13 @@ def main():
         print(f" {lv:4.0f}  {o:5.1f}   {s:5.2f}   {mc:5.2f}{flag}")
     if worst > 2.0:
         print(f"\nWARNING: peak channel noise gain is {worst:.2f}x (>2.0x) — expect visible grain/chroma blotching unless footage is denoised first.")
+    shadow_idx = int(np.where(levels == 16.0)[0][0])
+    shadow16_out = float(mapped_rgb[shadow_idx] @ LUMA)
+    if shadow16_out < 10.0:
+        print(
+            f"\nWARNING: dark shadows crushed (in=16 -> out={shadow16_out:.1f} < 10) — "
+            "video black sits around 14-18, not 0; preserve shadow detail instead of crushing blacks."
+        )
 
     neutral_probe_clean = False
     probe_issues = []

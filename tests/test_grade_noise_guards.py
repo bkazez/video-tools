@@ -90,3 +90,33 @@ def test_build_grade_lut_passes_neutral_white_and_lit_skin(tmp_path):
         capture_output=True, text=True, check=True,
     )
     assert "WARNING:" not in res.stdout
+
+
+def test_build_grade_lut_flags_crushed_blacks_and_passes_clean_floor(tmp_path):
+    bad_cube = tmp_path / "crushed.cube"
+    res_bad = subprocess.run(
+        [
+            sys.executable, str(ROOT / "bin" / "build-grade-lut"),
+            "--wb", "1.0,1.0,1.0",
+            "--point", "0:0", "--point", "16:6", "--point", "128:150", "--point", "255:255",
+            "--probe", "16,16,16:black_jacket",
+            "--out", str(bad_cube),
+        ],
+        capture_output=True, text=True, check=True,
+    )
+    assert "WARNING: dark shadows crushed" in res_bad.stdout
+    assert "black_jacket has crushed blacks" in res_bad.stdout
+
+    good_cube = tmp_path / "sculpted.cube"
+    res_good = subprocess.run(
+        [
+            sys.executable, str(ROOT / "bin" / "build-grade-lut"),
+            "--wb", "1.0,1.0,1.0",
+            "--point", "0:14", "--point", "16:28", "--point", "128:165", "--point", "255:255",
+            "--probe", "16,16,16:black_jacket",
+            "--out", str(good_cube),
+        ],
+        capture_output=True, text=True, check=True,
+    )
+    assert "crushed" not in res_good.stdout
+    assert "WARNING:" not in res_good.stdout
