@@ -1,0 +1,1497 @@
+#!/usr/bin/env python3
+"""100% deterministic social-media Reel builder and verifier.
+
+    social-reel spec.json [--out PATH] [--check] [--dump-frames DIR --frame-times 0.04,2.0]
+
+Enforces every house Reel rule deterministically before and after encoding:
+
+  1. Zero head fade-in by default (frame 0 at 100% brightness, 5-10 ms audio
+     zero-crossing anti-click ramp only).
+  2. Myriad Pro plain white ONLY across every title and caption (zero accent
+     colors, verified both on the spec and pixel-by-pixel on every PNG).
+  3. Equal-size, lighter-weight translations (translation lines render at the
+     EXACT same font size as primary lines, differentiated purely by lighter
+     font weight such as Semibold -> Light Italic / Light).
+  4. Pixel-exact Instagram Reels safe-zone gate before encoding.
+  5. No film grain and no hqdn3d IIR ghosting; honest grade LUT verification
+     (dark shadow slope < 1.0, zero green cast / underexposed skin warnings)
+     and 2-stage 10-bit adaptive temporal atadenoise applied before any
+     virtual pan, single-pass from original camera footage.
+  6. 16-bit linear-light C-infinity smootherstep picture fade-out + slow
+     perceptual cno fade (--shape loudness, verified exit 0), staggered past
+     black, constant gain only (never manual fader rides), -1.0 dBTP guard.
+  7. Automated post-encode verification (ffprobe bt709/yuv420p/9:16/+faststart,
+     ebur128 true peak, frame-noise clean thresholds) and atomic new-inode
+     delivery.
+"""
+
+import argparse
+import glob
+import importlib.machinery
+import importlib.util
+import json
+import math
+import os
+import re
+import shutil
+import struct
+import subprocess
+import sys
+import tempfile
+from pathlib import Path
+
+import numpy as np
+from PIL import Image, ImageDraw, ImageFilter, ImageFont
+import scipy.io.wavfile as wavfile
+
+BIN_DIR = Path(__file__).resolve().parent
+REPO_DIR = BIN_DIR.parent
+
+DEFAULT_SAFE_ZONE = {
+    "x_min": 90,
+    "x_max": 940,
+    "y_min": 210,
+    "y_max": 1480,
+}
+
+DEFAULT_NR_PRE = "atadenoise=0a=0.018:0b=0.036:1a=0.02:1b=0.04:2a=0.02:2b=0.04:s=5"
+DEFAULT_NR_POST = "format=yuv422p10le,atadenoise=0a=0.095:0b=0.22:1a=0.11:1b=0.25:2a=0.11:2b=0.25:s=15"
+
+FORBIDDEN_FILTER_PATTERNS = (
+    ("hqdn3d", re.compile(r"\bhqdn3d\b", re.IGNORECASE)),
+    ("filmgrain", re.compile(r"\bfilmgrain\b", re.IGNORECASE)),
+    ("addgrain", re.compile(r"\baddgrain\b", re.IGNORECASE)),
+    ("noise=", re.compile(r"(?:^|[,;\s])noise=", re.IGNORECASE)),
+)
+
+FORBIDDEN_COLOR_KEYS = (
+    "color",
+    "fill",
+    "highlight",
+    "accent",
+    "accent_color",
+    "emphasis_color",
+    "translation_color",
+    "sub_color",
+    "text_color",
+)
+
+FORBIDDEN_SIZE_KEYS = (
+    "translation_font_size",
+    "sub_font_size",
+    "sub_size",
+    "translation_size",
+)
+
+WEIGHT_TABLE = {
+    "light": (300, False, ["MyriadPro-Light.otf"], "Light"),
+    "light italic": (300, True, ["MyriadPro-LightIt.otf"], "Light Italic"),
+    "regular": (400, False, ["MyriadPro-Regular.otf"], "Regular"),
+    "italic": (400, True, ["MyriadPro-It.otf"], "Italic"),
+    "semibold": (600, False, ["MyriadPro-Semibold.otf"], "Semibold"),
+    "semibold italic": (600, True, ["MyriadPro-SemiboldIt.otf"], "Semibold Italic"),
+    "bold": (700, False, ["MyriadPro-Bold.otf"], "Bold"),
+    "bold italic": (700, True, ["MyriadPro-BoldIt.otf"], "Bold Italic"),
+    "black": (900, False, ["MyriadPro-Black.otf"], "Black"),
+    "black italic": (900, True, ["MyriadPro-BlackIt.otf"], "Black Italic"),
+}
+
+
+class ReelError(RuntimeError):
+    """Base error for deterministic social-reel gate failures."""
+
+
+class SpecError(ReelError):
+    """Invalid or rule-violating Reel specification."""
+
+
+class FontNotFoundError(ReelError):
+    """Myriad Pro font or requested weight not found."""
+
+
+class CaptionGateError(ReelError):
+    """Caption violated plain-white, equal-size, or IG Reels safe-zone gate."""
+
+
+class GradeGateError(ReelError):
+    """Color grade violated shadow slope or color-honesty checks."""
+
+
+class VerifyGateError(ReelError):
+    """Post-encode ffprobe, faststart, ebur128, or frame-noise check failed."""
+
+
+def _load_sibling_module(script_name):
+    path = BIN_DIR / script_name
+    loader = importlib.machinery.SourceFileLoader(
+        f"_video_tools_{script_name.replace('-', '_')}", str(path)
+    )
+    spec = importlib.util.spec_from_loader(loader.name, loader)
+    mod = importlib.util.module_from_spec(spec)
+    loader.exec_module(mod)
+    return mod
+
+
+def _parse_color_is_plain_white(val):
+    """Return True iff `val` represents pure/neutral white (no chroma)."""
+    if val is None:
+        return True
+    if isinstance(val, str):
+        s = val.strip().lower()
+        if s in ("white", "#fff", "#ffffff"):
+            return True
+        m = re.fullmatch(r"#([0-9a-f]{6})([0-9a-f]{2})?", s)
+        if m:
+            hx = m.group(1)
+            r, g, b = int(hx[0:2], 16), int(hx[2:4], 16), int(hx[4:6], 16)
+            return r == g == b and r >= 240
+        return False
+    if isinstance(val, (list, tuple)) and len(val) in (3, 4):
+        try:
+            r, g, b = int(val[0]), int(val[1]), int(val[2])
+        except (TypeError, ValueError):
+            return False
+        return r == g == b and r >= 240
+    return False
+
+
+def _normalize_weight(name):
+    key = re.sub(r"\s+", " ", str(name).strip().lower())
+    if key not in WEIGHT_TABLE:
+        raise SpecError(
+            f"Unsupported Myriad Pro weight {name!r}; choose from: {', '.join(sorted(WEIGHT_TABLE))}"
+        )
+    return key
+
+
+def weight_numeric(name):
+    return WEIGHT_TABLE[_normalize_weight(name)][0]
+
+
+def total_shots_duration(shots):
+    return round(sum(float(s["duration"]) for s in shots), 6)
+
+
+def validate_spec(spec):
+    """Validate every deterministic house rule on the parsed JSON spec."""
+    if not isinstance(spec, dict):
+        raise SpecError("Spec must be a JSON object")
+
+    width = int(spec.get("width", 1080))
+    height = int(spec.get("height", 1920))
+    fps = float(spec.get("fps", 25))
+    if width <= 0 or height <= 0 or width % 2 or height % 2:
+        raise SpecError(f"Output dimensions must be positive even integers, got {width}x{height}")
+    if fps <= 0:
+        raise SpecError(f"fps must be positive, got {fps}")
+
+    # 1. Zero head fade-in on Reels by default
+    head_fade_in_s = float(spec.get("head_fade_in_s", 0.0))
+    if head_fade_in_s != 0.0 and not spec.get("allow_head_fade_in", False):
+        raise SpecError(
+            f"Reels NEVER fade in (head_fade_in_s={head_fade_in_s}). "
+            "Keep head_fade_in_s=0.0 (frame 0 at 100% brightness and full audio level)."
+        )
+    anti_click_ms = float(spec.get("anti_click_ms", 6.0))
+    if not (0.0 < anti_click_ms <= 10.0):
+        raise SpecError(
+            f"anti_click_ms must be in (0, 10] ms (zero-crossing anti-click ramp only), got {anti_click_ms}"
+        )
+
+    # Shots validation
+    shots = spec.get("shots")
+    if not isinstance(shots, list) or not shots:
+        raise SpecError("Spec must include a non-empty 'shots' list")
+    for idx, shot in enumerate(shots):
+        if "source" not in shot or "duration" not in shot or "crop" not in shot:
+            raise SpecError(f"Shot {idx} requires 'source', 'duration', and 'crop'")
+        if float(shot["duration"]) <= 0:
+            raise SpecError(f"Shot {idx} duration must be > 0")
+        crop = shot["crop"]
+        for k in ("w", "h", "x", "y"):
+            if k not in crop:
+                raise SpecError(f"Shot {idx} crop missing '{k}'")
+        if int(crop["w"]) <= 0 or int(crop["h"]) <= 0:
+            raise SpecError(f"Shot {idx} crop width/height must be positive")
+        if "pan" in shot and shot["pan"] is not None:
+            pan = shot["pan"]
+            if float(pan.get("duration_s", 0)) <= 0:
+                raise SpecError(f"Shot {idx} pan.duration_s must be > 0")
+            if float(pan.get("start_s", 0)) < 0:
+                raise SpecError(f"Shot {idx} pan.start_s must be >= 0")
+
+    dur = total_shots_duration(shots)
+    max_dur = spec.get("max_duration_s", 180.0)
+    if max_dur is not None and dur > float(max_dur) + 1e-6:
+        raise SpecError(
+            f"Total Reel duration {dur:.2f}s exceeds max_duration_s={float(max_dur):.2f}s"
+        )
+
+    # 5. No film grain and no hqdn3d IIR ghosting
+    denoise = spec.get("denoise", {})
+    if denoise is None:
+        denoise = {}
+    denoise_enabled = bool(denoise.get("enabled", True))
+    nr_pre = denoise.get("pre_lut", DEFAULT_NR_PRE)
+    nr_post = denoise.get("post_lut", DEFAULT_NR_POST)
+    for label, flt in (("denoise.pre_lut", nr_pre), ("denoise.post_lut", nr_post)):
+        if flt:
+            for bad_name, pat in FORBIDDEN_FILTER_PATTERNS:
+                if pat.search(flt):
+                    raise SpecError(
+                        f"Forbidden filter {bad_name!r} in {label}: never add film grain or use hqdn3d IIR smearing"
+                    )
+    if denoise_enabled:
+        if "atadenoise" not in (nr_pre or "") and "atadenoise" not in (nr_post or ""):
+            raise SpecError("denoise.enabled requires adaptive temporal atadenoise")
+
+    # 2 & 3. Captions: Myriad Pro plain white ONLY + equal-size lighter-weight translations
+    captions = spec.get("captions")
+    if captions is not None:
+        if not isinstance(captions, dict):
+            raise SpecError("'captions' must be an object")
+        font_family = captions.get("font_family", "Myriad Pro")
+        if "myriad" not in str(font_family).lower():
+            raise SpecError(
+                f"Only Myriad Pro is permitted for captions/titles (got font_family={font_family!r})"
+            )
+        for k in FORBIDDEN_COLOR_KEYS:
+            if k in captions and not _parse_color_is_plain_white(captions[k]):
+                raise SpecError(
+                    f"Plain white ONLY for captions: rejected captions.{k}={captions[k]!r}"
+                )
+        base_size = int(captions.get("font_size", 52))
+        if base_size <= 0:
+            raise SpecError(f"captions.font_size must be positive, got {base_size}")
+        for sk in FORBIDDEN_SIZE_KEYS:
+            if sk in captions and captions[sk] is not None and int(captions[sk]) != base_size:
+                raise SpecError(
+                    f"Translations MUST be the exact same font size as primary text "
+                    f"(got captions.{sk}={captions[sk]} != font_size={base_size})"
+                )
+        primary_w = _normalize_weight(captions.get("primary_weight", "Semibold"))
+        trans_w = _normalize_weight(captions.get("translation_weight", "Light Italic"))
+        if weight_numeric(primary_w) <= weight_numeric(trans_w):
+            raise SpecError(
+                f"Primary weight ({primary_w}, {weight_numeric(primary_w)}) must be strictly "
+                f"heavier than translation weight ({trans_w}, {weight_numeric(trans_w)})"
+            )
+        items = captions.get("items", [])
+        if not isinstance(items, list):
+            raise SpecError("captions.items must be a list")
+        prev_end = -1.0
+        for idx, item in enumerate(items):
+            cid = item.get("id", f"c{idx+1:02d}")
+            for k in FORBIDDEN_COLOR_KEYS:
+                if k in item and not _parse_color_is_plain_white(item[k]):
+                    raise SpecError(
+                        f"Plain white ONLY for captions: rejected {cid}.{k}={item[k]!r}"
+                    )
+            if "font_family" in item and "myriad" not in str(item["font_family"]).lower():
+                raise SpecError(
+                    f"Only Myriad Pro is permitted for captions (rejected {cid}.font_family={item['font_family']!r})"
+                )
+            item_size = int(item.get("font_size", base_size))
+            for sk in FORBIDDEN_SIZE_KEYS:
+                if sk in item and item[sk] is not None and int(item[sk]) != item_size:
+                    raise SpecError(
+                        f"Translations MUST be the exact same font size as primary text "
+                        f"(rejected {cid}.{sk}={item[sk]} != {item_size})"
+                    )
+            lines = item.get("lines")
+            if not isinstance(lines, list) or not lines or not all(isinstance(x, str) and x.strip() for x in lines):
+                raise SpecError(f"Caption {cid} must have a non-empty list of text lines")
+            s_t = float(item["start_s"])
+            e_t = float(item["end_s"])
+            if not (0.0 <= s_t < e_t <= dur + 1e-3):
+                raise SpecError(
+                    f"Caption {cid} timing [{s_t}, {e_t}] out of bounds for duration {dur:.2f}s"
+                )
+            if s_t < prev_end - 1e-6:
+                raise SpecError(
+                    f"Caption {cid} start_s={s_t} overlaps previous caption end_s={prev_end}"
+                )
+            prev_end = e_t
+
+    # 6. Audio and picture fade-out validation
+    audio = spec.get("audio")
+    if not isinstance(audio, dict):
+        raise SpecError("Spec must include an 'audio' object")
+    if not audio.get("wav") and not audio.get("continuo"):
+        raise SpecError("audio must specify either 'wav' or 'continuo'")
+    if audio.get("continuo"):
+        c_cfg = audio["continuo"]
+        if "from_s" in c_cfg and "to_s" in c_cfg:
+            a_dur = float(c_cfg["to_s"]) - float(c_cfg["from_s"])
+            if abs(a_dur - dur) > 0.15:
+                raise SpecError(
+                    f"audio.continuo span ({a_dur:.2f}s) does not match total shots duration ({dur:.2f}s)"
+                )
+    if audio.get("fader_rides") or audio.get("volume_automation"):
+        raise SpecError("Never use manual fader rides — constant gain only")
+    tp_limit = float(audio.get("true_peak_limit_dbtp", -1.0))
+    if tp_limit > -1.0 + 1e-9:
+        raise SpecError(f"audio.true_peak_limit_dbtp must be <= -1.0 dBTP, got {tp_limit}")
+
+    pic_fade = spec.get("picture_fade_out")
+    if pic_fade is not None:
+        fs = float(pic_fade["start_s"])
+        fe = float(pic_fade["end_s"])
+        if not (0.0 < fs < fe <= dur + 1e-6):
+            raise SpecError(
+                f"picture_fade_out [{fs}, {fe}] invalid for duration {dur:.2f}s"
+            )
+        min_stagger = float(pic_fade.get("min_stagger_s", 0.5))
+        if dur - fe < min_stagger - 1e-6:
+            raise SpecError(
+                f"Audio must stagger past black by at least {min_stagger:.2f}s "
+                f"(picture ends at {fe:.2f}s, total duration is {dur:.2f}s)"
+            )
+
+    tail_fade_s = float(audio.get("tail_fade_s", 0.0))
+    if tail_fade_s < 0:
+        raise SpecError(f"audio.tail_fade_s must be >= 0, got {tail_fade_s}")
+    if audio.get("tail_fade_shape", "loudness") != "loudness":
+        raise SpecError("audio.tail_fade_shape must be 'loudness' (perceptual sones S-curve)")
+
+    return {
+        "width": width,
+        "height": height,
+        "fps": fps,
+        "duration_s": dur,
+        "anti_click_ms": anti_click_ms,
+    }
+
+
+def _default_font_search_dirs():
+    candidates = [
+        "/Library/Fonts",
+        os.path.expanduser("~/Library/Fonts"),
+    ]
+    candidates.extend(sorted(glob.glob("/Applications/Adobe InDesign*/Resources/Required/fonts")))
+    candidates.extend(sorted(glob.glob("/Applications/Adobe InDesign*/Resources/pdfl/Resource/Fonts")))
+    candidates.extend(sorted(glob.glob("/Applications/Adobe*/Resources/Required/fonts")))
+    candidates.extend(sorted(glob.glob("/Library/Application Support/Adobe/Fonts")))
+    return [d for d in candidates if os.path.isdir(d)]
+
+
+def find_myriad_font(weight_name, size, font_dirs=None):
+    """Locate Myriad Pro (static OTF or Variable Concept OTF) at the requested weight."""
+    key = _normalize_weight(weight_name)
+    _num, is_italic, static_names, var_instance = WEIGHT_TABLE[key]
+    dirs = list(font_dirs) if font_dirs is not None else _default_font_search_dirs()
+
+    # 1. Prefer exact static OTF matching requested weight
+    for d in dirs:
+        for fname in static_names:
+            p = os.path.join(d, fname)
+            if os.path.isfile(p):
+                return ImageFont.truetype(p, size), p, None
+
+    # 2. Fall back to Adobe Myriad Variable Concept OTF with exact named instance
+    var_name = "MyriadVariableConcept-Italic.otf" if is_italic else "MyriadVariableConcept-Roman.otf"
+    for d in dirs:
+        p = os.path.join(d, var_name)
+        if os.path.isfile(p):
+            font = ImageFont.truetype(p, size)
+            try:
+                avail = [n.decode("utf-8") if isinstance(n, bytes) else str(n) for n in font.get_variation_names()]
+            except Exception as exc:
+                raise FontNotFoundError(f"Myriad Variable font at {p} lacks variation support: {exc}") from exc
+            if var_instance not in avail:
+                raise FontNotFoundError(
+                    f"Weight instance {var_instance!r} not in {p} (available: {avail})"
+                )
+            font.set_variation_by_name(var_instance)
+            return font, p, var_instance
+
+    raise FontNotFoundError(
+        f"Could not find Myriad Pro font for weight {weight_name!r} "
+        f"(searched static {static_names} and variable {var_name} in {dirs})"
+    )
+
+
+def _assert_achromatic_rgba(img, label):
+    arr = np.asarray(img)
+    visible = arr[..., 3] > 0
+    if not np.any(visible):
+        return
+    rgb = arr[visible, :3].astype(np.int16)
+    max_chroma = int(
+        max(
+            np.max(np.abs(rgb[:, 0] - rgb[:, 1])),
+            np.max(np.abs(rgb[:, 1] - rgb[:, 2])),
+            np.max(np.abs(rgb[:, 0] - rgb[:, 2])),
+        )
+    )
+    if max_chroma > 0:
+        raise CaptionGateError(
+            f"{label}: detected chromatic pixels (max channel diff={max_chroma}); "
+            "plain white + neutral black shadow/scrim ONLY"
+        )
+
+
+def render_captions(spec, out_dir, font_dirs=None):
+    """Render scrim + all plain-white Myriad Pro caption PNGs and run safe-zone gate."""
+    captions = spec.get("captions")
+    if not captions:
+        return {"scrim": None, "items": []}
+
+    os.makedirs(out_dir, exist_ok=True)
+    W = int(spec.get("width", 1080))
+    H = int(spec.get("height", 1920))
+    safe = dict(DEFAULT_SAFE_ZONE)
+    if spec.get("safe_zone"):
+        safe.update({k: int(v) for k, v in spec["safe_zone"].items()})
+
+    # Scrim PNG (neutral black smoothstep alpha band)
+    scrim_cfg = captions.get("scrim") or {}
+    scrim_path = None
+    if scrim_cfg.get("enabled", True):
+        y_top = int(scrim_cfg.get("y_top", 1220))
+        y_p0 = int(scrim_cfg.get("y_peak_start", 1340))
+        y_p1 = int(scrim_cfg.get("y_peak_end", 1445))
+        y_bot = int(scrim_cfg.get("y_bottom", 1550))
+        max_alpha = int(scrim_cfg.get("max_alpha", 125))
+        scrim_arr = np.zeros((H, W, 4), dtype=np.uint8)
+        ys = np.arange(max(0, y_top), min(H, y_bot))
+        u = np.where(
+            ys < y_p0,
+            (ys - y_top) / max(1.0, float(y_p0 - y_top)),
+            np.where(
+                ys <= y_p1,
+                1.0,
+                np.maximum(0.0, 1.0 - (ys - y_p1) / max(1.0, float(y_bot - y_p1))),
+            ),
+        )
+        u = np.clip(u, 0.0, 1.0)
+        alpha = (max_alpha * (u * u * (3.0 - 2.0 * u))).astype(np.uint8)
+        scrim_arr[ys, :, 3] = alpha[:, None]
+        scrim_img = Image.fromarray(scrim_arr, mode="RGBA")
+        _assert_achromatic_rgba(scrim_img, "scrim.png")
+        scrim_path = os.path.join(out_dir, "scrim.png")
+        scrim_img.save(scrim_path)
+
+    base_size = int(captions.get("font_size", 52))
+    primary_weight = captions.get("primary_weight", "Semibold")
+    trans_weight = captions.get("translation_weight", "Light Italic")
+    line_gap = int(captions.get("line_gap_px", 14))
+    trans_gap = int(captions.get("translation_gap_px", 18))
+    anchor_y = int(captions.get("anchor_y", 1318))
+    center_y = captions.get("center_y")  # optional vertical centering target
+    shadow_blur = float(captions.get("shadow_blur", 7.0))
+
+    font_cache = {}
+
+    def get_font(weight_name, sz):
+        k = (weight_name, sz)
+        if k not in font_cache:
+            font_cache[k] = find_myriad_font(weight_name, sz, font_dirs=font_dirs)
+        return font_cache[k]
+
+    rendered = []
+    for idx, item in enumerate(captions.get("items", [])):
+        cid = item.get("id", f"c{idx+1:02d}")
+        sz = int(item.get("font_size", base_size))
+        p_weight = item.get("primary_weight", primary_weight)
+        t_weight = item.get("translation_weight", trans_weight)
+        if weight_numeric(p_weight) <= weight_numeric(t_weight):
+            raise CaptionGateError(
+                f"{cid}: primary_weight ({p_weight}) must be heavier than translation_weight ({t_weight})"
+            )
+
+        f_main, main_path, main_var = get_font(p_weight, sz)
+        f_sub, sub_path, sub_var = get_font(t_weight, sz)
+
+        primary_lines = list(item["lines"])
+        trans = item.get("translation")
+        if trans is None:
+            trans_lines = []
+        elif isinstance(trans, str):
+            trans_lines = [trans]
+        elif isinstance(trans, list):
+            trans_lines = list(trans)
+        else:
+            raise CaptionGateError(f"{cid}: translation must be a string or list of strings")
+
+        # Measure line metrics using ascent+descent for consistent baseline rhythm
+        probe_img = Image.new("RGBA", (10, 10), (0, 0, 0, 0))
+        pdraw = ImageDraw.Draw(probe_img)
+        line_step = int(round(sz * 1.18)) + line_gap
+
+        rows = []
+        for txt in primary_lines:
+            rows.append(("primary", txt, f_main, (255, 255, 255, 255)))
+        for txt in trans_lines:
+            rows.append(("translation", txt, f_sub, (245, 245, 245, 242)))
+
+        # Compute y positions for each row
+        y_offsets = []
+        cur_y = 0
+        for r_i, (kind, txt, fnt, _fill) in enumerate(rows):
+            if r_i > 0:
+                prev_kind = rows[r_i - 1][0]
+                if prev_kind == "primary" and kind == "translation":
+                    cur_y += int(round(sz * 1.18)) + trans_gap
+                else:
+                    cur_y += line_step
+            y_offsets.append(cur_y)
+
+        # Anchor block vertically
+        if center_y is not None:
+            block_h = y_offsets[-1] + int(round(sz * 1.18))
+            y0 = int(round(float(center_y) - block_h / 2.0))
+        else:
+            # Single line with no translation centers cleanly inside the 2-line band
+            if len(rows) == 1:
+                y0 = anchor_y + int(round(line_step * 0.45))
+            else:
+                y0 = anchor_y
+
+        fg = Image.new("RGBA", (W, H), (0, 0, 0, 0))
+        sh = Image.new("RGBA", (W, H), (0, 0, 0, 0))
+        dfg = ImageDraw.Draw(fg)
+        dsh = ImageDraw.Draw(sh)
+
+        line_boxes = []
+        for (kind, txt, fnt, fill), dy in zip(rows, y_offsets):
+            y = y0 + dy
+            bbox = pdraw.textbbox((0, 0), txt, font=fnt)
+            tw = bbox[2] - bbox[0]
+            x = (W - tw) / 2.0 - bbox[0]
+            # Subtle neutral black drop shadow for legibility
+            dsh.text((x, y + 3), txt, font=fnt, fill=(0, 0, 0, 235))
+            dsh.text((x, y + 1), txt, font=fnt, fill=(0, 0, 0, 185))
+            dfg.text((x, y), txt, font=fnt, fill=fill)
+            line_boxes.append((x + bbox[0], y + bbox[1], x + bbox[2], y + bbox[3]))
+
+        # Verify zero vertical overlap between consecutive lines
+        for i in range(1, len(line_boxes)):
+            if line_boxes[i - 1][3] >= line_boxes[i][1]:
+                raise CaptionGateError(
+                    f"{cid}: line {i} overlaps previous line "
+                    f"(prev_y_bot={line_boxes[i-1][3]:.1f} >= next_y_top={line_boxes[i][1]:.1f})"
+                )
+
+        # Exact rendered foreground pixel bounding box (the true ink bounds!)
+        ink_bbox = fg.getbbox()
+        if ink_bbox is None:
+            raise CaptionGateError(f"{cid}: rendered empty caption PNG")
+        xl, yt, xr, yb = ink_bbox
+
+        if not (
+            xl >= safe["x_min"]
+            and xr <= safe["x_max"]
+            and yt >= safe["y_min"]
+            and yb <= safe["y_max"]
+        ):
+            raise CaptionGateError(
+                f"{cid} ({primary_lines!r} / {trans_lines!r}): violates IG Reels safe zone! "
+                f"rendered ink bbox=[x:{xl}..{xr}, y:{yt}..{yb}] vs "
+                f"allowed=[x:{safe['x_min']}..{safe['x_max']}, y:{safe['y_min']}..{safe['y_max']}]"
+            )
+
+        comp = Image.alpha_composite(sh.filter(ImageFilter.GaussianBlur(shadow_blur)), fg)
+        _assert_achromatic_rgba(comp, f"{cid}.png")
+
+        png_path = os.path.join(out_dir, f"{cid}.png")
+        comp.save(png_path)
+        rendered.append(
+            {
+                "id": cid,
+                "path": png_path,
+                "start_s": float(item["start_s"]),
+                "end_s": float(item["end_s"]),
+                "font_size": sz,
+                "primary_font": f"{Path(main_path).name}" + (f"[{main_var}]" if main_var else ""),
+                "translation_font": (
+                    f"{Path(sub_path).name}" + (f"[{sub_var}]" if sub_var else "")
+                    if trans_lines
+                    else None
+                ),
+                "bbox": {"x_left": xl, "y_top": yt, "x_right": xr, "y_bottom": yb},
+                "margins": {
+                    "left": xl,
+                    "right": W - xr,
+                    "top": yt,
+                    "bottom": H - yb,
+                },
+            }
+        )
+
+    return {"scrim": scrim_path, "items": rendered}
+
+
+def _parse_cube_neutral_axis(cube_path):
+    """Read a .cube LUT and return its 1D neutral diagonal (0..255 input -> RGB output)."""
+    size = None
+    rows = []
+    with open(cube_path, "r", encoding="utf-8") as fh:
+        for line in fh:
+            s = line.strip()
+            if not s or s.startswith("#") or s.startswith("TITLE") or s.startswith("DOMAIN_"):
+                continue
+            if s.startswith("LUT_3D_SIZE"):
+                size = int(s.split()[1])
+                continue
+            parts = s.split()
+            if len(parts) == 3:
+                rows.append([float(parts[0]), float(parts[1]), float(parts[2])])
+    if size is None or len(rows) != size ** 3:
+        raise GradeGateError(f"Invalid 3D .cube LUT at {cube_path}")
+    arr = np.asarray(rows, dtype=np.float64).reshape(size, size, size, 3)  # [b, g, r, 3]
+    idx = np.arange(size)
+    diag_rgb = arr[idx, idx, idx, :] * 255.0
+    in_lv = np.linspace(0.0, 255.0, size)
+    return in_lv, diag_rgb
+
+
+def build_and_verify_grade_lut(grade_spec, work_dir):
+    """Build (or verify) the grade LUT, enforcing dark shadow slope < 1.0 and honest color."""
+    if not grade_spec:
+        return {"base_lut": None, "grade_lut": None, "shadow_max_slope": None}
+
+    base_lut = grade_spec.get("base_lut")
+    if base_lut and not os.path.isfile(base_lut):
+        raise GradeGateError(f"base_lut not found: {base_lut}")
+
+    build_cfg = grade_spec.get("build")
+    cube_path = grade_spec.get("cube")
+    max_shadow_slope = float(
+        (build_cfg or {}).get("max_shadow_slope", grade_spec.get("max_shadow_slope", 1.0))
+    )
+    shadow_max_level = float(
+        (build_cfg or {}).get("shadow_max_level", grade_spec.get("shadow_max_level", 8.0))
+    )
+
+    if build_cfg:
+        bgl = _load_sibling_module("build-grade-lut")
+        points = [(float(p[0]), float(p[1])) for p in build_cfg["points"]]
+        wb = np.array([float(v) for v in build_cfg.get("wb", [1.0, 1.0, 1.0])], dtype=np.float64)
+        if len(wb) != 3:
+            raise GradeGateError("grade.build.wb must have 3 floats [R, G, B]")
+        sat = float(build_cfg.get("sat", 1.0))
+        shadow = (
+            np.array(build_cfg["shadow_tint"], dtype=np.float64)
+            if build_cfg.get("shadow_tint")
+            else None
+        )
+        highlight = (
+            np.array(build_cfg["highlight_tint"], dtype=np.float64)
+            if build_cfg.get("highlight_tint")
+            else None
+        )
+        size = int(build_cfg.get("size", 33))
+        curve = bgl.monotone_curve(points)
+
+        # Verify dark shadow slope < max_shadow_slope across 0..shadow_max_level
+        test_levels = np.linspace(0.0, shadow_max_level, max(6, int(shadow_max_level) + 1))
+        neutral = np.repeat(test_levels[:, None] / 255.0, 3, axis=1)
+        mapped = bgl.transform(neutral, wb, curve, sat, shadow, highlight) * 255.0
+        max_ch_slopes = np.max(
+            [np.gradient(mapped[:, c], test_levels) for c in range(3)], axis=0
+        )
+        worst_shadow_slope = float(np.max(max_ch_slopes))
+        if worst_shadow_slope >= max_shadow_slope:
+            raise GradeGateError(
+                f"Dark shadow LUT slope is {worst_shadow_slope:.3f}x (>= {max_shadow_slope:.2f}x) "
+                f"on 0..{shadow_max_level:.0f}/255 — hold shadow slope < {max_shadow_slope:.2f} "
+                "so camera sensor noise is compressed down, never amplified!"
+            )
+
+        # Run build-grade-lut probe checks (green cast + underexposed/sallow skin)
+        neutral_clean = False
+        warnings = []
+        probe_reports = []
+        for pr in build_cfg.get("probes", []):
+            rgb = np.array(pr["rgb"], dtype=np.float64) / 255.0
+            label = pr.get("label", "probe")
+            out = bgl.transform(rgb[None, :], wb, curve, sat, shadow, highlight)[0] * 255.0
+            w_list, is_clean_neutral = bgl.probe_warnings(label, out)
+            neutral_clean = neutral_clean or is_clean_neutral
+            warnings.extend(w_list)
+            probe_reports.append(
+                {
+                    "label": label,
+                    "out_rgb": [round(float(x), 1) for x in out],
+                    "luma_pct": round(float((out @ bgl.LUMA) / 2.55), 1),
+                    "rg": round(float(out[0] / max(out[1], 1e-6)), 3),
+                    "bg": round(float(out[2] / max(out[1], 1e-6)), 3),
+                }
+            )
+        if wb[0] < wb[1] * 0.98 and wb[2] < wb[1] * 0.98 and not neutral_clean:
+            warnings.append(
+                f"wb={wb.tolist()} pushes green above both R and B without a clean neutral probe"
+            )
+        if warnings:
+            raise GradeGateError("Grade honesty check failed:\n  - " + "\n  - ".join(warnings))
+
+        # Bake .cube file identically to build-grade-lut
+        out_cube = os.path.join(work_dir, "grade.cube")
+        axis = np.linspace(0.0, 1.0, size)
+        grid = np.stack(np.meshgrid(axis, axis, axis, indexing="ij"), -1)
+        rgb_grid = grid[..., ::-1].reshape(-1, 3)
+        out_grid = bgl.transform(rgb_grid, wb, curve, sat, shadow, highlight)
+        with open(out_cube, "w", encoding="utf-8") as fh:
+            wb_s = ",".join(f"{v:g}" for v in wb)
+            pts_s = " ".join(f"--point {int(a)}:{int(b)}" for a, b in points)
+            fh.write(f"# built by: social-reel via build-grade-lut --wb {wb_s} --sat {sat:g} {pts_s}\n")
+            fh.write(f'TITLE "{build_cfg.get("title", "social-reel-grade")}"\n')
+            fh.write(f"LUT_3D_SIZE {size}\n\n")
+            for row in out_grid:
+                fh.write(f"{row[0]:.6f} {row[1]:.6f} {row[2]:.6f}\n")
+        return {
+            "base_lut": base_lut,
+            "grade_lut": out_cube,
+            "shadow_max_slope": round(worst_shadow_slope, 3),
+            "probes": probe_reports,
+        }
+
+    if cube_path:
+        if not os.path.isfile(cube_path):
+            raise GradeGateError(f"grade.cube not found: {cube_path}")
+        in_lv, diag_rgb = _parse_cube_neutral_axis(cube_path)
+        mask = in_lv <= max(shadow_max_level, in_lv[1])
+        sub_lv = in_lv[mask]
+        sub_rgb = diag_rgb[mask]
+        slopes = np.max([np.gradient(sub_rgb[:, c], sub_lv) for c in range(3)], axis=0)
+        worst_shadow_slope = float(np.max(slopes))
+        if worst_shadow_slope >= max_shadow_slope:
+            raise GradeGateError(
+                f"grade.cube {cube_path} has dark shadow slope {worst_shadow_slope:.3f}x "
+                f"(>= {max_shadow_slope:.2f}x)"
+            )
+        return {
+            "base_lut": base_lut,
+            "grade_lut": cube_path,
+            "shadow_max_slope": round(worst_shadow_slope, 3),
+            "probes": [],
+        }
+
+    return {"base_lut": base_lut, "grade_lut": None, "shadow_max_slope": None, "probes": []}
+
+
+def smootherstep(u):
+    u = np.clip(u, 0.0, 1.0)
+    return u * u * u * (u * (u * 6.0 - 15.0) + 10.0)
+
+
+def generate_linear_fade_raw(total_duration, fps, pic_fade, out_path):
+    """Write 2x2 rgb48le 16-bit linear-light C-infinity smootherstep fade ramp."""
+    n_frames = int(round(total_duration * fps))
+    if n_frames <= 0:
+        raise SpecError("total_duration * fps must be >= 1 frame")
+
+    fade_start = float(pic_fade["start_s"]) if pic_fade else total_duration + 1.0
+    fade_end = float(pic_fade["end_s"]) if pic_fade else total_duration + 2.0
+
+    buf = bytearray(n_frames * 2 * 2 * 3 * 2)
+    view = np.frombuffer(buf, dtype="<u2").reshape(n_frames, 2, 2, 3)
+    for f in range(n_frames):
+        tf = f / fps
+        if tf <= fade_start:
+            g = 1.0
+        elif tf < fade_end:
+            g = float(1.0 - smootherstep((tf - fade_start) / (fade_end - fade_start)))
+        else:
+            g = 0.0
+        # Convert linear-light gain to Rec.709 gamma code value (16-bit)
+        k = 0.0 if g <= 0.0 else float(g ** 0.45)
+        view[f, :, :, :] = int(round(k * 65535))
+
+    # Hard invariant: zero head fade-in -> frame 0 MUST be 100% brightness (65535)
+    assert int(view[0, 0, 0, 0]) == 65535, "Frame 0 must be at 100% brightness"
+    with open(out_path, "wb") as fh:
+        fh.write(buf)
+    return n_frames, out_path
+
+
+def _apply_constant_gain_and_anticlick(in_wav, out_wav, gain_db, anti_click_ms):
+    sr, x = wavfile.read(in_wav)
+    if x.dtype == np.int16:
+        y = x.astype(np.float64) / 32768.0
+    elif x.dtype == np.int32:
+        y = x.astype(np.float64) / 2147483648.0
+    else:
+        y = x.astype(np.float64)
+    if y.ndim == 1:
+        y = y[:, None]
+
+    if gain_db != 0.0:
+        y *= 10.0 ** (float(gain_db) / 20.0)
+
+    # Half-cosine zero-crossing head anti-click ramp ONLY (5-10 ms, never audible fade-in)
+    ramp_n = min(len(y), max(1, int(round((anti_click_ms / 1000.0) * sr))))
+    ramp = 0.5 * (1.0 - np.cos(np.pi * np.arange(ramp_n, dtype=np.float64) / ramp_n))
+    y[:ramp_n] *= ramp[:, None]
+    wavfile.write(out_wav, sr, y.astype(np.float32))
+    return sr, len(y) / float(sr)
+
+
+def prepare_audio(spec, work_dir):
+    """Prepare mastered, constant-gain, -1 dBTP guarded, cno-faded 48 kHz PCM WAV."""
+    audio = spec["audio"]
+    anti_click_ms = float(spec.get("anti_click_ms", 6.0))
+    tail_fade_s = float(audio.get("tail_fade_s", 0.0))
+    tail_shape = audio.get("tail_fade_shape", "loudness")
+
+    if audio.get("wav") and audio.get("preprocessed", False):
+        wav_path = audio["wav"]
+        if not os.path.isfile(wav_path):
+            raise ReelError(f"audio.wav not found: {wav_path}")
+        if tail_fade_s > 0:
+            v = subprocess.run(["cno", "fade", wav_path, "--tail"], capture_output=True, text=True)
+            if v.returncode != 0:
+                raise ReelError(
+                    f"Preprocessed audio failed `cno fade --tail` verification (exit {v.returncode}): "
+                    f"{v.stdout}\n{v.stderr}"
+                )
+        return wav_path
+
+    if audio.get("continuo"):
+        c_cfg = audio["continuo"]
+        src_proj = Path(c_cfg["project"]).resolve()
+        if not src_proj.is_file():
+            raise ReelError(f"Continuo project not found: {src_proj}")
+        # Work strictly on a temp copy + symlinked Media; NEVER modify the original project!
+        work_cno = os.path.join(work_dir, "work.cno")
+        shutil.copy2(src_proj, work_cno)
+        media_src = src_proj.parent / "Media"
+        if media_src.exists():
+            os.symlink(media_src, os.path.join(work_dir, "Media"))
+
+        seq = c_cfg["sequence"]
+        mix_cfg = c_cfg.get("mix")
+        if mix_cfg:
+            if mix_cfg.get("own_master", True):
+                subprocess.run(
+                    ["cno", "sequence", "set", work_cno, seq, "--own-master"],
+                    check=True,
+                    capture_output=True,
+                    text=True,
+                )
+            cmd = [
+                "cno", "mix", work_cno,
+                "--sequence", seq,
+                "--from", f"{float(mix_cfg['from_s']):.3f}",
+                "--to", f"{float(mix_cfg['to_s']):.3f}",
+                "--lead", str(mix_cfg["lead"]),
+                "--lead-phon", f"{float(mix_cfg.get('lead_phon', 2.0)):g}",
+                "--lead-tol-phon", f"{float(mix_cfg.get('lead_tol_phon', 0.5)):g}",
+                "--force",
+            ]
+            subprocess.run(cmd, check=True)
+
+        raw_wav = os.path.join(work_dir, "audio_raw_f32.wav")
+        subprocess.run(
+            [
+                "cno", "render", work_cno,
+                "--sequence", seq,
+                "--from", f"{float(c_cfg['from_s']):.3f}",
+                "--to", f"{float(c_cfg['to_s']):.3f}",
+                "--rate", "48000",
+                "--bits", "32",
+                "--out", raw_wav,
+                "--quiet",
+            ],
+            check=True,
+        )
+    else:
+        raw_wav = audio["wav"]
+        if not os.path.isfile(raw_wav):
+            raise ReelError(f"audio.wav not found: {raw_wav}")
+
+    # Constant gain + 6 ms zero-crossing head anti-click ramp
+    gain_db = float(audio.get("constant_gain_db", 0.0))
+    const_wav = os.path.join(work_dir, "audio_const_f32.wav")
+    _apply_constant_gain_and_anticlick(raw_wav, const_wav, gain_db, anti_click_ms)
+
+    # 4x-oversampled true-peak guard limiter (-1.0 dBTP -> 0.88 linear ceiling ~ -1.11 dBTP)
+    tp_db = float(audio.get("true_peak_limit_dbtp", -1.0))
+    limit_lin = min(0.88, round(10.0 ** ((tp_db - 0.11) / 20.0), 4))
+    leveled_wav = os.path.join(work_dir, "audio_leveled_24.wav")
+    subprocess.run(
+        [
+            "ffmpeg", "-v", "error", "-y", "-i", const_wav,
+            "-af", f"aresample=192000,alimiter=limit={limit_lin}:attack=5:release=60:level=false,aresample=48000",
+            "-ar", "48000", "-ac", "2", "-c:a", "pcm_s24le", leveled_wav,
+        ],
+        check=True,
+    )
+
+    if tail_fade_s > 0.0:
+        faded_wav = os.path.join(work_dir, "audio_final.wav")
+        # Standalone `cno fade` exits 1 when the *input* tail was audible even after writing --out
+        subprocess.run(
+            [
+                "cno", "fade", leveled_wav,
+                "--tail", "--fade", f"{tail_fade_s:g}",
+                "--shape", tail_shape,
+                "--out", faded_wav,
+            ],
+            check=False,
+            capture_output=True,
+            text=True,
+        )
+        if not os.path.isfile(faded_wav):
+            raise ReelError("cno fade did not write faded output WAV")
+        # Mandatory verification: `cno fade faded.wav --tail` MUST exit 0
+        verify = subprocess.run(
+            ["cno", "fade", faded_wav, "--tail"],
+            capture_output=True,
+            text=True,
+        )
+        if verify.returncode != 0:
+            raise ReelError(
+                f"cno fade verification failed (exit {verify.returncode}):\n"
+                f"{verify.stdout}\n{verify.stderr}"
+            )
+        final_wav = faded_wav
+    else:
+        final_wav = leveled_wav
+
+    save_audio = spec["audio"].get("save_processed_wav")
+    if save_audio:
+        os.makedirs(os.path.dirname(os.path.abspath(save_audio)), exist_ok=True)
+        shutil.copy2(final_wav, save_audio)
+
+    return final_wav
+
+
+def _escape_lut_path(p):
+    return str(p).replace("\\", "\\\\").replace("'", "\\'").replace(":", "\\:")
+
+
+def _detect_aac_encoder():
+    res = subprocess.run(
+        ["ffmpeg", "-v", "error", "-encoders"], capture_output=True, text=True
+    )
+    if res.returncode == 0 and " aac_at " in res.stdout:
+        return "aac_at"
+    return "aac"
+
+
+def build_ffmpeg_plan(spec, grade_info, caption_info, fade_raw_path, audio_path, out_mp4):
+    """Build deterministic single-pass ffmpeg input args and filter_complex script."""
+    W = int(spec.get("width", 1080))
+    H = int(spec.get("height", 1920))
+    fps = float(spec.get("fps", 25))
+    fps_str = f"{int(fps)}" if fps.is_integer() else f"{fps:g}"
+
+    denoise = spec.get("denoise") or {}
+    denoise_enabled = bool(denoise.get("enabled", True))
+    nr_pre = denoise.get("pre_lut", DEFAULT_NR_PRE) if denoise_enabled else ""
+    nr_post = denoise.get("post_lut", DEFAULT_NR_POST) if denoise_enabled else ""
+
+    base_lut = grade_info.get("base_lut")
+    grade_lut = grade_info.get("grade_lut")
+
+    inputs = []
+    shots = spec["shots"]
+    for shot in shots:
+        inputs.extend(
+            [
+                "-ss", f"{float(shot.get('start', 0.0)):.3f}",
+                "-t", f"{float(shot['duration']):.3f}",
+                "-i", str(shot["source"]),
+            ]
+        )
+
+    fade_idx = len(shots)
+    inputs.extend(
+        ["-f", "rawvideo", "-pix_fmt", "rgb48le", "-s", "2x2", "-r", fps_str, "-i", fade_raw_path]
+    )
+
+    audio_idx = fade_idx + 1
+    inputs.extend(["-i", audio_path])
+
+    next_idx = audio_idx + 1
+    scrim_idx = None
+    if caption_info.get("scrim"):
+        scrim_idx = next_idx
+        inputs.extend(["-i", caption_info["scrim"]])
+        next_idx += 1
+
+    cap_indices = []
+    for cap in caption_info.get("items", []):
+        cap_indices.append((next_idx, cap))
+        inputs.extend(["-i", cap["path"]])
+        next_idx += 1
+
+    fg_lines = []
+    for i, shot in enumerate(shots):
+        c = shot["crop"]
+        cw, ch, cx, cy = int(c["w"]), int(c["h"]), int(c["x"]), int(c["y"])
+        pan = shot.get("pan")
+
+        chain = []
+        if pan:
+            tx = int(pan.get("to_x", cx))
+            ty = int(pan.get("to_y", cy))
+            bx, by = min(cx, tx), min(cy, ty)
+            bw, bh = cw + abs(tx - cx), ch + abs(ty - cy)
+            # Static enclosing crop BEFORE temporal NR so atadenoise sees 100% locked-off camera!
+            chain.append(f"crop={bw}:{bh}:{bx}:{by}")
+        else:
+            chain.append(f"crop={cw}:{ch}:{cx}:{cy}")
+
+        if nr_pre:
+            chain.append(nr_pre)
+
+        if base_lut or grade_lut:
+            chain.append("format=gbrpf32le")
+            if base_lut:
+                chain.append(f"lut3d='{_escape_lut_path(base_lut)}'")
+            if grade_lut:
+                chain.append(f"lut3d='{_escape_lut_path(grade_lut)}'")
+
+        if nr_post:
+            chain.append(nr_post)
+
+        if pan:
+            tx = int(pan.get("to_x", cx))
+            ty = int(pan.get("to_y", cy))
+            bx, by = min(cx, tx), min(cy, ty)
+            p_start = float(pan["start_s"])
+            p_dur = float(pan["duration_s"])
+            u = f"clip((t-{p_start:.4f})/{p_dur:.4f},0,1)"
+            s_expr = f"pow({u},3)*({u}*({u}*6-15)+10)"
+            dx = tx - cx
+            dy = ty - cy
+            x0_rel = cx - bx
+            y0_rel = cy - by
+            x_expr = f"{x0_rel}+{dx}*{s_expr}" if dx != 0 else f"{x0_rel}"
+            y_expr = f"{y0_rel}+{dy}*{s_expr}" if dy != 0 else f"{y0_rel}"
+            chain.append("setpts=PTS-STARTPTS")
+            chain.append(f"crop={cw}:{ch}:x='{x_expr}':y='{y_expr}'")
+
+        chain.append(f"scale={W}:{H}:flags=lanczos")
+        chain.append("setsar=1")
+        chain.append(f"fps={fps_str}")
+        chain.append("setpts=PTS-STARTPTS")
+        fg_lines.append(f"[{i}:v]" + ",".join(chain) + f"[v{i}]")
+
+    if len(shots) == 1:
+        fg_lines.append("[v0]format=rgba[vc]")
+    else:
+        concat_in = "".join(f"[v{i}]" for i in range(len(shots)))
+        fg_lines.append(f"{concat_in}concat=n={len(shots)}:v=1:a=0,format=rgba[vc]")
+
+    cur = "vc"
+    if scrim_idx is not None:
+        scrim_cfg = (spec.get("captions") or {}).get("scrim") or {}
+        if "start_s" in scrim_cfg and "end_s" in scrim_cfg:
+            enable_expr = f"between(t,{float(scrim_cfg['start_s']):.3f},{float(scrim_cfg['end_s']):.3f})"
+        elif cap_indices:
+            pad = float(scrim_cfg.get("pad_s", 0.10))
+            merge_gap = float(scrim_cfg.get("merge_gap_s", 1.2))
+            dur_total = total_shots_duration(shots)
+            spans = []
+            for _idx, cap in cap_indices:
+                a = max(0.0, cap["start_s"] - pad)
+                b = min(dur_total, cap["end_s"] + pad)
+                if spans and a <= spans[-1][1] + merge_gap:
+                    spans[-1][1] = max(spans[-1][1], b)
+                else:
+                    spans.append([a, b])
+            enable_expr = "+".join(f"between(t,{a:.3f},{b:.3f})" for a, b in spans)
+        else:
+            enable_expr = f"between(t,0.000,{total_shots_duration(shots):.3f})"
+        fg_lines.append(
+            f"[{cur}][{scrim_idx}:v]overlay=0:0:enable='{enable_expr}'[vs]"
+        )
+        cur = "vs"
+
+    for k, (inp_idx, cap) in enumerate(cap_indices):
+        nxt = f"vc{k+1}"
+        fg_lines.append(
+            f"[{cur}][{inp_idx}:v]overlay=0:0:"
+            f"enable='between(t,{cap['start_s']:.3f},{cap['end_s']:.3f})'[{nxt}]"
+        )
+        cur = nxt
+
+    # 16-bit linear-light multiply fade -> explicit Rec.709 TV-range yuv420p
+    fg_lines.append(f"[{cur}]format=rgb48le[vrgb16]")
+    fg_lines.append(f"[{fade_idx}:v]scale={W}:{H}:flags=neighbor,setsar=1,format=rgb48le[fmask]")
+    fg_lines.append("[vrgb16][fmask]blend=all_mode=multiply[vfaded]")
+    fg_lines.append(
+        "[vfaded]scale=out_color_matrix=bt709:out_range=tv,setsar=1,format=yuv420p,"
+        "setparams=color_primaries=bt709:color_trc=bt709:colorspace=bt709:range=tv[vout]"
+    )
+
+    filter_script = ";\n".join(fg_lines) + "\n"
+    enc = spec.get("encode") or {}
+    crf = str(enc.get("crf", 17))
+    preset = str(enc.get("preset", "slow"))
+    audio_codec = enc.get("audio_codec") or _detect_aac_encoder()
+    audio_bitrate = str(enc.get("audio_bitrate", "320k"))
+
+    out_args = [
+        "-map", "[vout]",
+        "-map", f"{audio_idx}:a",
+        "-c:v", "libx264",
+        "-crf", crf,
+        "-preset", preset,
+        "-profile:v", "high",
+        "-level:v", "4.1",
+        "-x264-params", "colorprim=bt709:transfer=bt709:colormatrix=bt709",
+        "-color_primaries", "bt709",
+        "-color_trc", "bt709",
+        "-colorspace", "bt709",
+        "-color_range", "tv",
+        "-c:a", audio_codec,
+        "-b:a", audio_bitrate,
+        "-ar", "48000",
+        "-movflags", "+faststart",
+        "-shortest",
+        str(out_mp4),
+    ]
+    return inputs, filter_script, out_args
+
+
+def check_mp4_faststart(mp4_path):
+    """Verify MP4 top-level `moov` atom precedes `mdat` atom (+faststart)."""
+    moov_pos = None
+    mdat_pos = None
+    size_total = os.path.getsize(mp4_path)
+    with open(mp4_path, "rb") as fh:
+        pos = 0
+        while pos + 8 <= size_total:
+            fh.seek(pos)
+            header = fh.read(8)
+            if len(header) < 8:
+                break
+            box_size, box_type = struct.unpack(">I4s", header)
+            if box_size == 1:
+                ext = fh.read(8)
+                if len(ext) < 8:
+                    break
+                box_size = struct.unpack(">Q", ext)[0]
+            elif box_size == 0:
+                box_size = size_total - pos
+            if box_size < 8:
+                break
+            if box_type == b"moov" and moov_pos is None:
+                moov_pos = pos
+            elif box_type == b"mdat" and mdat_pos is None:
+                mdat_pos = pos
+            pos += box_size
+    if moov_pos is None or mdat_pos is None:
+        raise VerifyGateError(
+            f"MP4 box inspection failed on {mp4_path} (moov={moov_pos}, mdat={mdat_pos})"
+        )
+    if moov_pos > mdat_pos:
+        raise VerifyGateError(
+            f"MP4 lacks +faststart: moov ({moov_pos}) appears after mdat ({mdat_pos})"
+        )
+    return {"moov_offset": moov_pos, "mdat_offset": mdat_pos}
+
+
+def parse_ebur128_summary(stderr_text):
+    """Parse integrated LUFS, LRA, and True Peak from ffmpeg ebur128 output."""
+    summary_idx = stderr_text.rfind("Summary:")
+    tail = stderr_text[summary_idx:] if summary_idx != -1 else stderr_text
+    m_i = re.search(r"I:\s*(-?\d+(?:\.\d+)?)\s*LUFS", tail)
+    m_lra = re.search(r"LRA:\s*(-?\d+(?:\.\d+)?)\s*LU", tail)
+    m_pk = re.search(r"Peak:\s*(-?\d+(?:\.\d+)?)\s*dBFS", tail)
+    if not (m_i and m_lra and m_pk):
+        raise VerifyGateError(f"Could not parse ebur128 summary:\n{tail[-500:]}")
+    return {
+        "integrated_lufs": float(m_i.group(1)),
+        "lra_lu": float(m_lra.group(1)),
+        "true_peak_dbfs": float(m_pk.group(1)),
+    }
+
+
+def verify_output(mp4_path, spec):
+    """Run ffprobe, +faststart, ebur128, and frame-noise gates on the rendered MP4."""
+    W = int(spec.get("width", 1080))
+    H = int(spec.get("height", 1920))
+    vcfg = spec.get("verify") or {}
+
+    faststart = check_mp4_faststart(mp4_path)
+
+    pr = subprocess.run(
+        [
+            "ffprobe", "-v", "error", "-print_format", "json",
+            "-show_streams", "-show_format", str(mp4_path),
+        ],
+        capture_output=True,
+        text=True,
+        check=True,
+    )
+    info = json.loads(pr.stdout)
+    streams = info.get("streams", [])
+    v_streams = [s for s in streams if s.get("codec_type") == "video"]
+    a_streams = [s for s in streams if s.get("codec_type") == "audio"]
+    if not v_streams or not a_streams:
+        raise VerifyGateError(f"Expected both video and audio streams in {mp4_path}")
+    vs, aus = v_streams[0], a_streams[0]
+
+    checks = [
+        (vs.get("codec_name") == "h264", f"codec_name={vs.get('codec_name')} != h264"),
+        (int(vs.get("width", 0)) == W and int(vs.get("height", 0)) == H,
+         f"size={vs.get('width')}x{vs.get('height')} != {W}x{H}"),
+        (vs.get("sample_aspect_ratio") == "1:1", f"SAR={vs.get('sample_aspect_ratio')} != 1:1"),
+        (vs.get("pix_fmt") == "yuv420p", f"pix_fmt={vs.get('pix_fmt')} != yuv420p"),
+        (vs.get("color_range") == "tv", f"color_range={vs.get('color_range')} != tv"),
+        (vs.get("color_space") == "bt709", f"color_space={vs.get('color_space')} != bt709"),
+        (vs.get("color_transfer") == "bt709", f"color_transfer={vs.get('color_transfer')} != bt709"),
+        (vs.get("color_primaries") == "bt709", f"color_primaries={vs.get('color_primaries')} != bt709"),
+        (int(aus.get("sample_rate", 0)) == 48000, f"audio sample_rate={aus.get('sample_rate')} != 48000"),
+        (int(aus.get("channels", 0)) == 2, f"audio channels={aus.get('channels')} != 2"),
+    ]
+    if W * 16 == H * 9:
+        checks.append(
+            (vs.get("display_aspect_ratio") == "9:16", f"DAR={vs.get('display_aspect_ratio')} != 9:16")
+        )
+    failures = [msg for ok, msg in checks if not ok]
+    if failures:
+        raise VerifyGateError("ffprobe gate failed: " + "; ".join(failures))
+
+    # ebur128 true-peak & loudness check
+    eb = subprocess.run(
+        ["ffmpeg", "-hide_banner", "-i", str(mp4_path), "-af", "ebur128=peak=true", "-f", "null", "-"],
+        capture_output=True,
+        text=True,
+        check=True,
+    )
+    loudness = parse_ebur128_summary(eb.stderr)
+    max_tp = float(vcfg.get("max_true_peak_dbtp", -0.9))
+    if loudness["true_peak_dbfs"] > max_tp:
+        raise VerifyGateError(
+            f"True peak {loudness['true_peak_dbfs']:.2f} dBFS exceeds ceiling {max_tp:.2f} dBFS"
+        )
+
+    # frame-noise check (clean luma & chroma)
+    dur = float(info.get("format", {}).get("duration", total_shots_duration(spec["shots"])))
+    noise_at = vcfg.get("noise_at_s")
+    if noise_at is None:
+        noise_at = [min(2.5, max(0.5, dur * 0.25))]
+    max_luma_pct = float(vcfg.get("max_luma_noise_pct", 0.50))
+    max_chroma_pct = float(vcfg.get("max_chroma_noise_pct", 0.50))
+
+    noise_reports = []
+    if vcfg.get("check_noise", True) and noise_at:
+        fn_bin = str(BIN_DIR / "frame-noise")
+        for t in noise_at:
+            if float(t) + 0.8 >= dur:
+                continue
+            nr = subprocess.run(
+                [sys.executable, fn_bin, str(mp4_path), "--at", f"{float(t):.3f}", "--json"],
+                capture_output=True,
+                text=True,
+                check=True,
+            )
+            entry = json.loads(nr.stdout)[0]
+            y_pct = float(entry["Y"]["pct"])
+            c_pct = float(entry["chroma_pct"])
+            noise_reports.append(
+                {"at_s": float(t), "luma_pct": y_pct, "chroma_pct": c_pct, "u_pct": entry["U"]["pct"], "v_pct": entry["V"]["pct"]}
+            )
+            if y_pct >= max_luma_pct or c_pct >= max_chroma_pct:
+                raise VerifyGateError(
+                    f"frame-noise at {t}s failed clean gate: luma={y_pct:.2f}% (limit <{max_luma_pct:.2f}%), "
+                    f"chroma={c_pct:.2f}% (limit <{max_chroma_pct:.2f}%)"
+                )
+
+    return {
+        "ffprobe": {
+            "codec": vs["codec_name"],
+            "width": int(vs["width"]),
+            "height": int(vs["height"]),
+            "sar": vs["sample_aspect_ratio"],
+            "dar": vs.get("display_aspect_ratio"),
+            "pix_fmt": vs["pix_fmt"],
+            "fps": vs.get("r_frame_rate"),
+            "duration_s": round(dur, 3),
+            "video_bitrate_kbps": round(int(vs.get("bit_rate", 0)) / 1000.0, 1) if vs.get("bit_rate") else None,
+            "audio_codec": aus.get("codec_name"),
+            "audio_sample_rate": int(aus["sample_rate"]),
+            "audio_bitrate_kbps": round(int(aus.get("bit_rate", 0)) / 1000.0, 1) if aus.get("bit_rate") else None,
+        },
+        "faststart": faststart,
+        "ebur128": loudness,
+        "frame_noise": noise_reports,
+    }
+
+
+def atomic_deliver(src_path, dest_path):
+    """Copy to a same-volume temp file beside dest_path and atomically os.replace (new inode)."""
+    dest = Path(dest_path)
+    dest.parent.mkdir(parents=True, exist_ok=True)
+    fd, tmp_name = tempfile.mkstemp(prefix=".social-reel-stage-", suffix=".mp4", dir=str(dest.parent))
+    os.close(fd)
+    try:
+        shutil.copyfile(src_path, tmp_name)
+        with open(tmp_name, "rb") as fh:
+            os.fsync(fh.fileno())
+        os.replace(tmp_name, str(dest))
+    except Exception:
+        if os.path.exists(tmp_name):
+            os.unlink(tmp_name)
+        raise
+    return str(dest)
+
+
+def dump_frames(mp4_path, frame_dir, times):
+    os.makedirs(frame_dir, exist_ok=True)
+    paths = []
+    for t in times:
+        tag = f"f_{int(round(float(t) * 100)):05d}.png"
+        out = os.path.join(frame_dir, tag)
+        subprocess.run(
+            ["ffmpeg", "-v", "error", "-y", "-ss", f"{float(t):.3f}", "-i", str(mp4_path), "-vframes", "1", out],
+            check=True,
+        )
+        paths.append(out)
+    return paths
+
+
+def run_pipeline(spec, out_override=None, work_dir=None, keep_temp=False, check_only=False,
+                 font_dirs=None, dump_frames_dir=None, frame_times=None):
+    meta = validate_spec(spec)
+    output_path = out_override or spec.get("output")
+    if not check_only and not output_path:
+        raise SpecError("No output path specified (set 'output' in spec or pass --out)")
+
+    created_tmp = work_dir is None
+    wdir = work_dir or tempfile.mkdtemp(prefix="social-reel-")
+    os.makedirs(wdir, exist_ok=True)
+
+    try:
+        # 1. Build & verify grade LUT
+        grade_info = build_and_verify_grade_lut(spec.get("grade"), wdir)
+
+        # 2. Render & audit all plain-white Myriad Pro captions (safe-zone + achromatic gate)
+        cap_dir = os.path.join(wdir, "caps")
+        caption_info = render_captions(spec, cap_dir, font_dirs=font_dirs)
+
+        # 3. Generate 16-bit linear-light C-infinity smootherstep fade ramp (zero head fade-in)
+        fade_raw = os.path.join(wdir, "fade_lin16.raw")
+        n_frames, fade_raw = generate_linear_fade_raw(
+            meta["duration_s"], meta["fps"], spec.get("picture_fade_out"), fade_raw
+        )
+
+        report = {
+            "meta": meta,
+            "grade": grade_info,
+            "captions": {
+                "count": len(caption_info["items"]),
+                "scrim": bool(caption_info["scrim"]),
+                "items": caption_info["items"],
+            },
+            "fade_frames": n_frames,
+        }
+
+        if check_only:
+            return report
+
+        # 4. Verify all shot source files exist
+        for idx, shot in enumerate(spec["shots"]):
+            if not os.path.isfile(shot["source"]):
+                raise ReelError(f"Shot {idx} source file not found: {shot['source']}")
+
+        # 5. Prepare audio (constant gain + 6 ms anti-click + -1 dBTP guard + cno fade)
+        audio_wav = prepare_audio(spec, wdir)
+
+        # 6. Single-pass ffmpeg encode
+        staged_mp4 = os.path.join(wdir, "staged.mp4")
+        inputs, filter_script, out_args = build_ffmpeg_plan(
+            spec, grade_info, caption_info, fade_raw, audio_wav, staged_mp4
+        )
+        fg_path = os.path.join(wdir, "filtergraph.txt")
+        with open(fg_path, "w", encoding="utf-8") as fh:
+            fh.write(filter_script)
+
+        cmd = ["ffmpeg", "-v", "warning", "-stats", "-y", *inputs, "-filter_complex_script", fg_path, *out_args]
+        subprocess.run(cmd, check=True)
+
+        # 7. Automated post-encode verification BEFORE atomic delivery
+        verify_report = verify_output(staged_mp4, spec)
+        report["verify"] = verify_report
+
+        # 8. Optional verification frame extracts
+        if dump_frames_dir and frame_times:
+            report["dumped_frames"] = dump_frames(staged_mp4, dump_frames_dir, frame_times)
+
+        # 9. Atomic delivery (new inode)
+        delivered = atomic_deliver(staged_mp4, output_path)
+        report["output"] = delivered
+        report["size_bytes"] = os.path.getsize(delivered)
+        return report
+    finally:
+        if created_tmp and not keep_temp and os.path.isdir(wdir):
+            shutil.rmtree(wdir, ignore_errors=True)
+
+
+def main(argv=None):
+    ap = argparse.ArgumentParser(
+        description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter
+    )
+    ap.add_argument("spec", help="Path to declarative Reel JSON spec")
+    ap.add_argument("--out", help="Override output MP4 path from spec")
+    ap.add_argument("--work-dir", help="Working directory for intermediate files")
+    ap.add_argument("--keep-temp", action="store_true", help="Keep temporary working directory")
+    ap.add_argument(
+        "--check",
+        action="store_true",
+        help="Validate spec, verify grade LUT, and render/audit captions without encoding",
+    )
+    ap.add_argument("--dump-frames", help="Directory to extract verification PNG frames into")
+    ap.add_argument(
+        "--frame-times",
+        help="Comma-separated timestamps (seconds) to extract when --dump-frames is set",
+    )
+    ap.add_argument("--json", action="store_true", help="Print full JSON report")
+    args = ap.parse_args(argv)
+
+    with open(args.spec, "r", encoding="utf-8") as fh:
+        spec = json.load(fh)
+
+    ftimes = [float(x) for x in args.frame_times.split(",") if x.strip()] if args.frame_times else None
+    try:
+        report = run_pipeline(
+            spec,
+            out_override=args.out,
+            work_dir=args.work_dir,
+            keep_temp=args.keep_temp,
+            check_only=args.check,
+            dump_frames_dir=args.dump_frames,
+            frame_times=ftimes,
+        )
+    except ReelError as exc:
+        sys.stderr.write(f"social-reel: FAILED: {exc}\n")
+        return 1
+
+    if args.json:
+        print(json.dumps(report, indent=2))
+    else:
+        mode = "CHECK PASS" if args.check else "RENDER + VERIFY PASS"
+        print(f"social-reel: {mode}")
+        print(f"  duration: {report['meta']['duration_s']:.2f}s ({report['fade_frames']} frames @ {report['meta']['fps']:g} fps)")
+        if report["grade"].get("shadow_max_slope") is not None:
+            print(f"  grade: shadow_max_slope={report['grade']['shadow_max_slope']}x (<1.0x PASS)")
+        print(f"  captions: {report['captions']['count']} rendered, all plain-white Myriad Pro inside IG safe zone")
+        if not args.check:
+            v = report["verify"]
+            eb = v["ebur128"]
+            print(
+                f"  ffprobe: {v['ffprobe']['codec']} {v['ffprobe']['width']}x{v['ffprobe']['height']} "
+                f"SAR={v['ffprobe']['sar']} DAR={v['ffprobe']['dar']} {v['ffprobe']['pix_fmt']} bt709 +faststart"
+            )
+            print(
+                f"  ebur128: {eb['integrated_lufs']:.1f} LUFS, LRA {eb['lra_lu']:.1f} LU, "
+                f"True Peak {eb['true_peak_dbfs']:.1f} dBFS"
+            )
+            for nr in v["frame_noise"]:
+                print(
+                    f"  frame-noise @{nr['at_s']}s: luma={nr['luma_pct']:.2f}%, "
+                    f"chroma={nr['chroma_pct']:.2f}% (CLEAN)"
+                )
+            print(f"  delivered: {report['output']} ({report['size_bytes'] / (1024*1024):.1f} MB)")
+    return 0
+
+
+if __name__ == "__main__":
+    sys.exit(main())

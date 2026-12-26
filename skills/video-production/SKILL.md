@@ -81,12 +81,39 @@ Default fades look cheap for two separate reasons:
 ## Titles and captions
 
 - **One font only: Myriad Pro, plain white only.** Use `MyriadPro-Semibold` /
-  `MyriadPro-Regular` in plain white across every title, credit, and caption in
-  a video or Reel. Never add accent colors (no gold, yellow, or colored
-  emphasis words) and never mix font families or fall back to Georgia/serif.
+  `MyriadPro-Regular` in plain white (`#FFFFFF` + neutral black shadow/scrim
+  only) across every title, credit, and caption in a video or Reel. Never add
+  accent colors (no gold, yellow, or colored emphasis words) and never mix font
+  families or fall back to Georgia/serif.
+- **Equal-size, lighter-weight translations.** Render bilingual translations at
+  the **exact same font size** as the primary lyric/title line, differentiated
+  purely by **lighter font weight** (`MyriadPro-Light` / `MyriadPro-LightIt`
+  or `MyriadVariableConcept` Light / Light Italic vs `Semibold` primary) —
+  never shrink the translation font size.
 - **Never add film grain.** Hold dark shadow LUT slopes under `1.0` and apply
-  clean temporal noise reduction before the LUT so camera sensor noise never
-  reads like added grain.
+  2-stage 10-bit adaptive temporal `atadenoise` (never `hqdn3d` IIR smearing)
+  before any virtual pan so camera sensor noise never reads like added grain.
+
+## Deterministic Reel pipeline (`bin/social-reel`)
+
+For every social-media Reel, drive the build through `~/Projects/video-tools/bin/social-reel SPEC.json`
+instead of ad-hoc scripts. It deterministically enforces every house rule before
+and after encoding:
+
+- Zero head fade-in (`head_fade_in_s = 0.0`, frame 0 at 100% brightness, 6 ms
+  zero-crossing audio anti-click ramp only).
+- Plain-white Myriad Pro captions with equal-size lighter-weight translations,
+  pixel-checked for achromatic RGB and IG Reels safe zones (`x ∈ [90..940]`,
+  `y ∈ [210..1480]`) before encoding.
+- Honest grade LUT check via `build-grade-lut` (dark shadow slope `< 1.0`,
+  zero green cast or underexposed skin) + 2-stage 10-bit `atadenoise` applied
+  on a static enclosing crop before any C∞ smootherstep virtual pan, single-pass
+  from original camera footage.
+- Constant-gain audio (`cno mix` on a temp copy, never manual fader rides),
+  `-1.0 dBTP` peak guard, `cno fade --tail --shape loudness` (verified exit 0),
+  and 16-bit linear-light C∞ smootherstep picture fade-out staggered past black.
+- Automated post-encode verification (`ffprobe` `bt709`/`yuv420p`/`9:16`/`+faststart`,
+  `ebur128`, `frame-noise` clean thresholds) and atomic new-inode delivery.
 
 ## Audio delivery and upstream fixes
 
