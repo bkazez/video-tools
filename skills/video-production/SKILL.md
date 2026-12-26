@@ -93,14 +93,17 @@ Default fades look cheap for two separate reasons:
   purely by **lighter font weight** (`MyriadPro-Light` / `MyriadPro-LightIt`
   or `MyriadVariableConcept` Light / Light Italic vs `Semibold` primary) —
   never shrink the translation font size.
-- **Never add film grain, never use `hqdn3d`, and never stack heavy temporal NR on faces.**
+- **Zero NR by default — do not jack up color/exposure and hide noise behind NR.**
   Grade natively in float32 from camera log (`S-Log3 / S-Gamut3.Cine` -> scene-linear
-  WB + exposure + highlight roll-off + video-black toe -> ONE Rec.709 ODT; never stack
-  a Rec.709 curve LUT on top of an already-baked `LC-709` LUT). Hold dark shadow slopes
-  under `1.0` with proper video black (`~14–16/255`, never crushed `< 10` or washed
-  milky grey `> 28`), use at most single-stage gentle temporal `atadenoise` (`s <= 5`,
-  `0b <= 0.08`, never `s=11`/`15`/`17` which tears moving faces into ghost speckles)
-  before any virtual pan, and encode dark concert footage with `-crf 14` + `aq-mode=3`.
+  WB + conservative honest exposure + highlight roll-off + video-black toe -> ONE
+  Rec.709 ODT; never stack a Rec.709 curve LUT on top of an already-baked `LC-709`
+  LUT). Hold dark shadow slopes under `1.0` with proper video black (`~14–16/255`,
+  never crushed `< 10` or washed milky grey `> 28`) and keep peak channel gain
+  conservative (`<= 2.5x`, warn `> 1.8x`). Never add film grain, never use `hqdn3d`,
+  and leave temporal NR OFF by default (`--denoise` is opt-in only and strictly
+  capped at gentle `s <= 5`, `0b <= 0.08` — never `s=11`/`15`/`17` which tears
+  moving faces into ghost speckles). Encode dark concert footage with `-crf 14` +
+  `aq-mode=3`.
 
 ## Deterministic broadcast & Reel pipeline (`cno video`)
 
@@ -126,16 +129,17 @@ cno video export PROJ.cno reel --profile reels --verify --out reel.mp4
   applies scene-linear white balance before highlight roll-off and ONE Rec.709
   ODT, baked into a 65³ `.cube` applied in `gbrpf32le` (32-bit float). Refuses
   re-grading delivery copies when a camera original exists.
-- **Crushed-black, washed-black, and noise-introduced gates:** `cno video grade check`
-  and `cno video export --verify` gate dark shadow slope `< 1.0`, LUT video-black
-  toe (`16 -> >= 12/255`, `0 -> <= 20/255`), delivered shadow clipping (`p1 >= 10/255`,
+- **Crushed-black, washed-black, gain-ceiling, and noise-introduced gates:**
+  `cno video grade check` and `cno video export --verify` gate dark shadow slope
+  `< 1.0`, peak channel gain `<= 2.5x` (warn `> 1.8x`), LUT video-black toe
+  (`16 -> >= 12/255`, `0 -> <= 20/255`), delivered shadow clipping (`p1 >= 10/255`,
   `Y <= 4` fraction `<= 2%`), washed blacks, and source-vs-delivered luma & chroma
   noise introduced (`< 0.50%`).
-- **Motion-safe NR & dark-scene AQ:** Single-stage gentle `atadenoise` (`s <= 5`,
-  `0b <= 0.08`) on the static enclosing crop before float32 LUT and subpixel C∞
-  smootherstep fluid-head `--keyframes` (`zoompan`), rejecting `hqdn3d`, film
-  grain, and heavy `s > 7` face-tearing temporal NR; H.264 defaults to `-crf 14`
-  with `-x264-params aq-mode=3`.
+- **Zero NR by default & dark-scene AQ:** Runs zero temporal NR by default; opt-in
+  `--denoise` runs single-stage gentle `atadenoise` (`s <= 5`, `0b <= 0.08`) on the
+  static enclosing crop before float32 LUT and subpixel C∞ smootherstep fluid-head
+  `--keyframes` (`zoompan`), rejecting `hqdn3d`, film grain, and heavy `s > 7`
+  face-tearing temporal NR; H.264 defaults to `-crf 14` with `-x264-params aq-mode=3`.
 - **Zero head fade-in & direct Master sequence region audio:** Frame 0 starts at
   100% brightness (`--fade-in > 0` refused on Reels). `cno video seq bind --sequence Master --region NAME`
   renders read-only directly from the real `.cno` project (zero `/tmp` clones,
