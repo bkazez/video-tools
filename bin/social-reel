@@ -203,22 +203,43 @@ def validate_spec(spec):
     if not isinstance(shots, list) or not shots:
         raise SpecError("Spec must include a non-empty 'shots' list")
     for idx, shot in enumerate(shots):
-        if "source" not in shot or "duration" not in shot or "crop" not in shot:
-            raise SpecError(f"Shot {idx} requires 'source', 'duration', and 'crop'")
+        if "source" not in shot or "duration" not in shot:
+            raise SpecError(f"Shot {idx} requires 'source' and 'duration'")
+        if "crop" not in shot and "camera_path" not in shot:
+            raise SpecError(f"Shot {idx} requires either 'crop' or 'camera_path'")
         if float(shot["duration"]) <= 0:
             raise SpecError(f"Shot {idx} duration must be > 0")
-        crop = shot["crop"]
-        for k in ("w", "h", "x", "y"):
-            if k not in crop:
-                raise SpecError(f"Shot {idx} crop missing '{k}'")
-        if int(crop["w"]) <= 0 or int(crop["h"]) <= 0:
-            raise SpecError(f"Shot {idx} crop width/height must be positive")
+        if "crop" in shot and shot["crop"] is not None:
+            crop = shot["crop"]
+            for k in ("w", "h", "x", "y"):
+                if k not in crop:
+                    raise SpecError(f"Shot {idx} crop missing '{k}'")
+            if int(crop["w"]) <= 0 or int(crop["h"]) <= 0:
+                raise SpecError(f"Shot {idx} crop width/height must be positive")
         if "pan" in shot and shot["pan"] is not None:
             pan = shot["pan"]
             if float(pan.get("duration_s", 0)) <= 0:
                 raise SpecError(f"Shot {idx} pan.duration_s must be > 0")
             if float(pan.get("start_s", 0)) < 0:
                 raise SpecError(f"Shot {idx} pan.start_s must be >= 0")
+        if "camera_path" in shot and shot["camera_path"] is not None:
+            cp = shot["camera_path"]
+            kfs = cp.get("keyframes")
+            if not isinstance(kfs, list) or len(kfs) < 2:
+                raise SpecError(f"Shot {idx} camera_path.keyframes requires at least 2 keyframes")
+            prev_t = -1.0
+            for k_i, kf in enumerate(kfs):
+                for key in ("t", "x", "y", "w"):
+                    if key not in kf:
+                        raise SpecError(f"Shot {idx} camera_path keyframe {k_i} missing '{key}'")
+                kt = float(kf["t"])
+                if k_i == 0 and abs(kt) > 1e-6:
+                    raise SpecError(f"Shot {idx} camera_path first keyframe must start at t=0.0")
+                if kt <= prev_t:
+                    raise SpecError(f"Shot {idx} camera_path keyframe times must strictly increase")
+                if float(kf["w"]) <= 0:
+                    raise SpecError(f"Shot {idx} camera_path keyframe {k_i} w must be > 0")
+                prev_t = kt
 
     dur = total_shots_duration(shots)
     max_dur = spec.get("max_duration_s", 180.0)
@@ -1058,6 +1079,54 @@ def _detect_aac_encoder():
     return "aac"
 
 
+def _piecewise_smootherstep_expr(keyframes, field, offset=0.0):
+    """Build C-infinity piecewise smootherstep ffmpeg expression over `it` (input seconds)."""
+    v0 = float(keyframes[0][field]) - offset
+    terms = [f"{v0:.4f}"]
+    for a, b in zip(keyframes[:-1], keyframes[1:]):
+        dv = float(b[field]) - float(a[field])
+        if abs(dv) < 1e-6:
+            continue
+        t0 = float(a["t"])
+        dt = float(b["t"]) - t0
+        u = f"clip((it-{t0:.4f})/{dt:.4f},0,1)"
+        s = f"pow({u},3)*({u}*({u}*6-15)+10)"
+        sign = "+" if dv >= 0 else "-"
+        terms.append(f"{sign}{abs(dv):.4f}*{s}")
+    return "".join(terms)
+
+
+def _compute_camera_canvas(cp, out_w, out_h):
+    """Compute exact 9:16-compatible enclosing static canvas (bx, by, bw, bh, pad_h) for camera_path."""
+    kfs = cp["keyframes"]
+    g = math.gcd(out_w, out_h)
+    w_step = out_w // g
+    h_step = out_h // g
+    # Ensure both bw and pad_h are even integers so YUV420/422 never rounds dimensions
+    if w_step % 2 or h_step % 2:
+        w_step *= 2
+        h_step *= 2
+
+    if cp.get("canvas"):
+        c = cp["canvas"]
+        bx, by, bw, bh = int(c["x"]), int(c["y"]), int(c["w"]), int(c["h"])
+    else:
+        xs0 = [float(k["x"]) for k in kfs]
+        ys0 = [float(k["y"]) for k in kfs]
+        xs1 = [float(k["x"]) + float(k["w"]) for k in kfs]
+        ys1 = [float(k["y"]) + float(k["w"]) * out_h / out_w for k in kfs]
+        bx = max(0, int(math.floor(min(xs0))) // 2 * 2)
+        by = max(0, int(math.floor(min(ys0))) // 2 * 2)
+        bw = int(math.ceil(max(xs1) - bx))
+        bh = int(math.ceil(max(ys1) - by))
+        bh = ((bh + 1) // 2) * 2
+
+    # Round bw up to exact multiple of w_step so pad_h = bw * out_h / out_w is exact integer!
+    bw = ((bw + w_step - 1) // w_step) * w_step
+    pad_h = (bw // w_step) * h_step
+    return bx, by, bw, bh, pad_h
+
+
 def build_ffmpeg_plan(spec, grade_info, caption_info, fade_raw_path, audio_path, out_mp4):
     """Build deterministic single-pass ffmpeg input args and filter_complex script."""
     W = int(spec.get("width", 1080))
@@ -1107,20 +1176,24 @@ def build_ffmpeg_plan(spec, grade_info, caption_info, fade_raw_path, audio_path,
 
     fg_lines = []
     for i, shot in enumerate(shots):
-        c = shot["crop"]
-        cw, ch, cx, cy = int(c["w"]), int(c["h"]), int(c["x"]), int(c["y"])
-        pan = shot.get("pan")
-
+        cp = shot.get("camera_path")
         chain = []
-        if pan:
-            tx = int(pan.get("to_x", cx))
-            ty = int(pan.get("to_y", cy))
-            bx, by = min(cx, tx), min(cy, ty)
-            bw, bh = cw + abs(tx - cx), ch + abs(ty - cy)
+        if cp:
+            bx, by, bw, bh, pad_h = _compute_camera_canvas(cp, W, H)
             # Static enclosing crop BEFORE temporal NR so atadenoise sees 100% locked-off camera!
             chain.append(f"crop={bw}:{bh}:{bx}:{by}")
         else:
-            chain.append(f"crop={cw}:{ch}:{cx}:{cy}")
+            c = shot["crop"]
+            cw, ch, cx, cy = int(c["w"]), int(c["h"]), int(c["x"]), int(c["y"])
+            pan = shot.get("pan")
+            if pan:
+                tx = int(pan.get("to_x", cx))
+                ty = int(pan.get("to_y", cy))
+                bx, by = min(cx, tx), min(cy, ty)
+                bw, bh = cw + abs(tx - cx), ch + abs(ty - cy)
+                chain.append(f"crop={bw}:{bh}:{bx}:{by}")
+            else:
+                chain.append(f"crop={cw}:{ch}:{cx}:{cy}")
 
         if nr_pre:
             chain.append(nr_pre)
@@ -1136,27 +1209,45 @@ def build_ffmpeg_plan(spec, grade_info, caption_info, fade_raw_path, audio_path,
         if nr_post:
             chain.append(nr_post)
 
-        if pan:
-            tx = int(pan.get("to_x", cx))
-            ty = int(pan.get("to_y", cy))
-            bx, by = min(cx, tx), min(cy, ty)
-            p_start = float(pan["start_s"])
-            p_dur = float(pan["duration_s"])
-            u = f"clip((t-{p_start:.4f})/{p_dur:.4f},0,1)"
-            s_expr = f"pow({u},3)*({u}*({u}*6-15)+10)"
-            dx = tx - cx
-            dy = ty - cy
-            x0_rel = cx - bx
-            y0_rel = cy - by
-            x_expr = f"{x0_rel}+{dx}*{s_expr}" if dx != 0 else f"{x0_rel}"
-            y_expr = f"{y0_rel}+{dy}*{s_expr}" if dy != 0 else f"{y0_rel}"
+        if cp:
+            kfs = cp["keyframes"]
+            w_expr = _piecewise_smootherstep_expr(kfs, "w", offset=0.0)
+            x_expr = _piecewise_smootherstep_expr(kfs, "x", offset=float(bx))
+            y_expr = _piecewise_smootherstep_expr(kfs, "y", offset=float(by))
+            z_expr = f"{bw}/({w_expr})"
+            # Pad to exact output aspect ratio (bw x pad_h) so subpixel zoompan has ZERO distortion!
             chain.append("setpts=PTS-STARTPTS")
-            chain.append(f"crop={cw}:{ch}:x='{x_expr}':y='{y_expr}'")
-
-        chain.append(f"scale={W}:{H}:flags=lanczos")
-        chain.append("setsar=1")
-        chain.append(f"fps={fps_str}")
-        chain.append("setpts=PTS-STARTPTS")
+            if pad_h > bh:
+                chain.append(f"pad={bw}:{pad_h}:0:0:black")
+            chain.append(
+                f"zoompan=z='{z_expr}':x='{x_expr}':y='{y_expr}':d=1:s={W}x{H}:fps={fps_str}"
+            )
+            chain.append("setsar=1")
+            chain.append("setpts=PTS-STARTPTS")
+        else:
+            c = shot["crop"]
+            cw, ch, cx, cy = int(c["w"]), int(c["h"]), int(c["x"]), int(c["y"])
+            pan = shot.get("pan")
+            if pan:
+                tx = int(pan.get("to_x", cx))
+                ty = int(pan.get("to_y", cy))
+                bx, by = min(cx, tx), min(cy, ty)
+                p_start = float(pan["start_s"])
+                p_dur = float(pan["duration_s"])
+                u = f"clip((t-{p_start:.4f})/{p_dur:.4f},0,1)"
+                s_expr = f"pow({u},3)*({u}*({u}*6-15)+10)"
+                dx = tx - cx
+                dy = ty - cy
+                x0_rel = cx - bx
+                y0_rel = cy - by
+                x_expr = f"{x0_rel}+{dx}*{s_expr}" if dx != 0 else f"{x0_rel}"
+                y_expr = f"{y0_rel}+{dy}*{s_expr}" if dy != 0 else f"{y0_rel}"
+                chain.append("setpts=PTS-STARTPTS")
+                chain.append(f"crop={cw}:{ch}:x='{x_expr}':y='{y_expr}'")
+            chain.append(f"scale={W}:{H}:flags=lanczos")
+            chain.append("setsar=1")
+            chain.append(f"fps={fps_str}")
+            chain.append("setpts=PTS-STARTPTS")
         fg_lines.append(f"[{i}:v]" + ",".join(chain) + f"[v{i}]")
 
     if len(shots) == 1:

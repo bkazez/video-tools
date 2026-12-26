@@ -328,6 +328,45 @@ def test_filtergraph_applies_atadenoise_before_virtual_pan_and_linear_fade(tmp_p
         sr.validate_spec(spec_bad_cno)
 
 
+def test_camera_path_enforces_atadenoise_before_subpixel_zoompan(tmp_path):
+    sr = load_social_reel()
+    spec = base_spec()
+    spec["shots"] = [
+        {
+            "source": "/tmp/cam.mp4",
+            "start": 0.0,
+            "duration": 10.0,
+            "camera_path": {
+                "canvas": {"w": 2250, "h": 2160, "x": 720, "y": 0},
+                "keyframes": [
+                    {"t": 0.0, "x": 760, "y": 240, "w": 864},
+                    {"t": 4.0, "x": 760, "y": 240, "w": 864},
+                    {"t": 7.0, "x": 1740, "y": 0, "w": 1215},
+                    {"t": 10.0, "x": 1740, "y": 0, "w": 1215},
+                ],
+            },
+        }
+    ]
+    sr.validate_spec(spec)
+    fade_raw = str(tmp_path / "fade.raw")
+    sr.generate_linear_fade_raw(10.0, 25.0, spec["picture_fade_out"], fade_raw)
+    _in, fg, _out = sr.build_ffmpeg_plan(
+        spec,
+        {"base_lut": None, "grade_lut": "/tmp/g.cube"},
+        {"scrim": None, "items": []},
+        fade_raw,
+        "/tmp/audio.wav",
+        "/tmp/out.mp4",
+    )
+    shot0 = fg.splitlines()[0]
+    assert "crop=2250:2160:720:0" in shot0
+    assert "pad=2250:4000:0:0:black" in shot0
+    ata_idx = shot0.rfind("atadenoise=")
+    zp_idx = shot0.find("zoompan=z=")
+    assert 0 < ata_idx < zp_idx, f"Expected atadenoise before zoompan in: {shot0}"
+    assert "d=1:s=1080x1920:fps=25" in shot0
+
+
 def test_end_to_end_synthetic_render_verify_and_atomic_inode(tmp_path):
     sr = load_social_reel()
     src_mp4 = tmp_path / "source.mp4"
