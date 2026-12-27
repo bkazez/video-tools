@@ -10,12 +10,12 @@ Resolve, another editor, or scripts.
 
 ## Fades: linear-light picture S-curve + `cno fade` audio, staggered past black
 
-- **Reels, Shorts, and social clips NEVER fade in and NEVER open with dead air.**
-  Start frame 0 at full brightness and trim the opening right to the first
+- **Never default to a head fade-in on any video (Reels, Shorts, or concert/performance videos).**
+  Start frame 0 at full brightness by default; add a picture fade-in only when Ben explicitly asks for one.
+  Reels, Shorts, and social clips also NEVER open with dead air — trim the opening right to the first
   audible musical or vocal onset (`<= 50 ms` pre-onset, at most a 5–10 ms
   zero-crossing anti-click audio ramp; `cno video export --profile reels` fails
-  loud if leading silence exceeds `150 ms`). Only full concert/performance films
-  use a head fade-in.
+  loud if leading silence exceeds `150 ms`).
 
 Default fades look cheap for two separate reasons:
 
