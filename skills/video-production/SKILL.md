@@ -46,10 +46,13 @@ Default fades look cheap for two separate reasons:
 
 ## Editorial craft: serve the text and pick the most interesting shot at all times
 
-- **Hook immediately.** Never open on seconds of silence or a turned-away head.
-  Start in motion ~0.8–1.0 s before the first musical attack, and establish the
-  primary performer early enough to catch their breath and anticipation before
-  the first note.
+- **Hook immediately — start fast with the music on YouTube too.** Never open
+  on seconds of dead pre-roll, silence, stage setup, or a turned-away head.
+  For YouTube concert videos — especially fast, upbeat, or comic pieces — trim
+  pre-roll tightly into the music's first attack; you may keep a single brief
+  expressive visual beat (such as a performer's smile or eye contact right
+  before the downbeat) when it sets up the piece, and establish the primary
+  performer early enough to catch their breath before the first note.
 - **Communicate the text and drama.** A cutaway's facial expression and physical
   energy must match what is being sung or played — never drop a smiling or
   page-turning clip under grave text.
@@ -158,11 +161,17 @@ cno video export PROJ.cno reel --profile reels --verify --out reel.mp4
   shadows, and noise on a same-volume staging file, then atomically renames
   onto `--out` (fresh inode; failed gates leave any existing file untouched).
 
-## Audio delivery and upstream fixes
+## Audio delivery, standard render sets, and upstream fixes
 
-- **Uncompressed PCM audio.** Deliver 24-bit 48 kHz PCM (`pcm_s24le`), never
-  lossy AAC on hall recordings: 320 kbps AAC leaves perceptual-codec residual
-  ~26 dB under reverb tails. Verify every output with `ffprobe` (`codec_name`
+- **Standard deliverables for every video: YouTube (highest quality) + Instagram (highest quality) — never duplicate `.mov` and `.mp4` of the same cut.**
+  Configure every video project with `cno render-set video-defaults PROJ.cno --vseq NAME --out DIR`
+  (or `--kind youtube` and `--kind instagram` individually):
+  - **YouTube (`--kind youtube`):** single highest-quality horizontal `.mov` (native 4K when the `vseq` is 4K, H.264 `-crf 14` `preset=medium`, uncompressed 24-bit 48 kHz PCM `pcm_s24le`, `--verify`, `-14 LUFS / -1.0 dBTP` guard).
+  - **Instagram (`--kind instagram`):** single highest-quality vertical 9:16 `1080x1920` `.mp4` (H.264 `-crf 14` `preset=medium`, 320 kbps 48 kHz AAC, `+faststart`, `major_brand=isom`, `--burn`, `--verify`, `-14 LUFS / -1.0 dBTP` guard).
+  Never export both a `.mov` and a `.mp4` copy of the same deliverable.
+- **Uncompressed PCM audio on horizontal masters.** Deliver 24-bit 48 kHz PCM (`pcm_s24le`), never
+  lossy AAC on YouTube/hall masters: 320 kbps AAC leaves perceptual-codec residual
+  ~26 dB under reverb tails. Verify every `.mov` master with `ffprobe` (`codec_name`
   starts with `pcm_`).
 - **Fix the source project, not the output.** Quiet renders, clipped tails, bad
   names, or loudness targets belong in the mixing/mastering project (limiter
